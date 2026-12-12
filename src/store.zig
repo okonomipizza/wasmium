@@ -113,6 +113,21 @@ pub const Store = struct {
     pub fn global(self: *Store, addr: GlobalAddr) *GlobalInst {
         return &self.globals.items[addr];
     }
+
+    /// メモリを delta ページ分拡張し、成功すれば旧サイズ（ページ数）を返す。
+    /// 上限（max）超過時は null（memory.grow は -1 を返す）。拡張部分はゼロ初期化。
+    pub fn growMem(self: *Store, addr: MemAddr, delta_pages: u64) std.mem.Allocator.Error!?u64 {
+        const mi = &self.mems.items[addr];
+        const old_pages: u64 = mi.data.len / PAGE_SIZE;
+        const new_pages = old_pages + delta_pages;
+        if (mi.type.limits.max) |max| {
+            if (new_pages > max) return null;
+        }
+        const new_data = try self.alloc.realloc(mi.data, new_pages * PAGE_SIZE);
+        @memset(new_data[old_pages * PAGE_SIZE ..], 0);
+        mi.data = new_data;
+        return old_pages;
+    }
 };
 
 const testing = std.testing;

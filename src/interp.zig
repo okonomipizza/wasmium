@@ -7,6 +7,7 @@ const instance = @import("instance.zig");
 
 const Instruction = instr.Instruction;
 const BlockType = instr.BlockType;
+const MemArg = instr.MemArg;
 const Store = store.Store;
 const Module = module.Module;
 const Instance = instance.Instance;
@@ -22,7 +23,15 @@ pub const Error = error{
     InvalidConversionToInteger,
     /// 関数インデックスがインスタンスの func 空間を超えている。
     InvalidFuncIndex,
-    /// 未実装（グローバル/メモリ/間接呼び出しは順次追加）。
+    /// グローバルインデックスがインスタンスの global 空間を超えている。
+    InvalidGlobalIndex,
+    /// イミュータブルなグローバルへの global.set。
+    ImmutableGlobal,
+    /// メモリアクセスが境界外（トラップ）。
+    OutOfBoundsMemoryAccess,
+    /// メモリ命令を実行したが、インスタンスがメモリを持たない。
+    NoMemory,
+    /// 未実装（host 関数・間接呼び出しは順次追加）。
     Unimplemented,
 } || std.mem.Allocator.Error || instr.Error;
 
@@ -48,8 +57,8 @@ const Frame = struct {
     locals: []Value,
     /// 呼び出し元で再開する pc（ルートフレームでは 0 で未使用）。
     ret_pc: usize,
-    /// この関数を収容するインスタンスの func マッピング（call 解決用）。
-    funcs: []const FuncAddr,
+    /// この関数を収容するインスタンス（call / global / memory の index 解決用）。
+    inst: *const Instance,
     /// この関数の関数フレームを積む前の controls の高さ（リターン時に戻す）。
     control_base: usize,
 };
@@ -166,7 +175,7 @@ pub const Interpreter = struct {
                     if (self.doBranch(@intCast(self.controls.items.len - 1))) return;
                 },
                 .call => |func_idx| {
-                    const funcs = self.frames.items[self.frames.items.len - 1].funcs;
+                    const funcs = self.frames.items[self.frames.items.len - 1].inst.funcs;
                     if (func_idx >= funcs.len) return error.InvalidFuncIndex;
                     const callee = funcs[func_idx];
                     const n = self.store.func(callee).type.params.len;
@@ -188,17 +197,140 @@ pub const Interpreter = struct {
                 .local_get => |i| try self.stack.append(self.alloc, self.locals[i]),
                 .local_set => |i| self.locals[i] = self.stack.pop().?,
                 .local_tee => |i| self.locals[i] = self.stack.items[self.stack.items.len - 1],
-                .global_get, .global_set => return error.Unimplemented,
+                .global_get => |g| {
+                    const globals = self.frames.items[self.frames.items.len - 1].inst.globals;
+                    if (g >= globals.len) return error.InvalidGlobalIndex;
+                    try self.stack.append(self.alloc, self.store.global(globals[g]).value);
+                },
+                .global_set => |g| {
+                    const globals = self.frames.items[self.frames.items.len - 1].inst.globals;
+                    if (g >= globals.len) return error.InvalidGlobalIndex;
+                    const gi = self.store.global(globals[g]);
+                    if (!gi.mutable) return error.ImmutableGlobal;
+                    gi.value = self.stack.pop().?;
+                },
 
-                // memory
-                .i32_load, .i64_load, .f32_load, .f64_load,
-                .i32_load8_s, .i32_load8_u, .i32_load16_s, .i32_load16_u,
-                .i64_load8_s, .i64_load8_u, .i64_load16_s, .i64_load16_u,
-                .i64_load32_s, .i64_load32_u,
-                .i32_store, .i64_store, .f32_store, .f64_store,
-                .i32_store8, .i32_store16, .i64_store8, .i64_store16, .i64_store32,
-                .memory_size, .memory_grow,
-                => return error.Unimplemented,
+                // memory load
+                .i32_load => |m| {
+                    const b = try self.loadSlice(m, 4);
+                    try self.push(.{ .i32 = @bitCast(readLE(u32, b)) });
+                },
+                .i64_load => |m| {
+                    const b = try self.loadSlice(m, 8);
+                    try self.push(.{ .i64 = @bitCast(readLE(u64, b)) });
+                },
+                .f32_load => |m| {
+                    const b = try self.loadSlice(m, 4);
+                    try self.push(.{ .f32 = @bitCast(readLE(u32, b)) });
+                },
+                .f64_load => |m| {
+                    const b = try self.loadSlice(m, 8);
+                    try self.push(.{ .f64 = @bitCast(readLE(u64, b)) });
+                },
+                .i32_load8_s => |m| {
+                    const b = try self.loadSlice(m, 1);
+                    try self.push(.{ .i32 = @as(i8, @bitCast(b[0])) });
+                },
+                .i32_load8_u => |m| {
+                    const b = try self.loadSlice(m, 1);
+                    try self.push(.{ .i32 = b[0] });
+                },
+                .i32_load16_s => |m| {
+                    const b = try self.loadSlice(m, 2);
+                    try self.push(.{ .i32 = @as(i16, @bitCast(readLE(u16, b))) });
+                },
+                .i32_load16_u => |m| {
+                    const b = try self.loadSlice(m, 2);
+                    try self.push(.{ .i32 = readLE(u16, b) });
+                },
+                .i64_load8_s => |m| {
+                    const b = try self.loadSlice(m, 1);
+                    try self.push(.{ .i64 = @as(i8, @bitCast(b[0])) });
+                },
+                .i64_load8_u => |m| {
+                    const b = try self.loadSlice(m, 1);
+                    try self.push(.{ .i64 = b[0] });
+                },
+                .i64_load16_s => |m| {
+                    const b = try self.loadSlice(m, 2);
+                    try self.push(.{ .i64 = @as(i16, @bitCast(readLE(u16, b))) });
+                },
+                .i64_load16_u => |m| {
+                    const b = try self.loadSlice(m, 2);
+                    try self.push(.{ .i64 = readLE(u16, b) });
+                },
+                .i64_load32_s => |m| {
+                    const b = try self.loadSlice(m, 4);
+                    try self.push(.{ .i64 = @as(i32, @bitCast(readLE(u32, b))) });
+                },
+                .i64_load32_u => |m| {
+                    const b = try self.loadSlice(m, 4);
+                    try self.push(.{ .i64 = readLE(u32, b) });
+                },
+
+                // memory store
+                .i32_store => |m| {
+                    const v = self.popI32();
+                    const dst = try self.storeSlice(m, 4);
+                    writeLE(u32, dst, @bitCast(v));
+                },
+                .i64_store => |m| {
+                    const v = self.popI64();
+                    const dst = try self.storeSlice(m, 8);
+                    writeLE(u64, dst, @bitCast(v));
+                },
+                .f32_store => |m| {
+                    const v = self.popF32();
+                    const dst = try self.storeSlice(m, 4);
+                    writeLE(u32, dst, @bitCast(v));
+                },
+                .f64_store => |m| {
+                    const v = self.popF64();
+                    const dst = try self.storeSlice(m, 8);
+                    writeLE(u64, dst, @bitCast(v));
+                },
+                .i32_store8 => |m| {
+                    const v = self.popI32();
+                    const dst = try self.storeSlice(m, 1);
+                    dst[0] = @truncate(@as(u32, @bitCast(v)));
+                },
+                .i32_store16 => |m| {
+                    const v = self.popI32();
+                    const dst = try self.storeSlice(m, 2);
+                    writeLE(u16, dst, @truncate(@as(u32, @bitCast(v))));
+                },
+                .i64_store8 => |m| {
+                    const v = self.popI64();
+                    const dst = try self.storeSlice(m, 1);
+                    dst[0] = @truncate(@as(u64, @bitCast(v)));
+                },
+                .i64_store16 => |m| {
+                    const v = self.popI64();
+                    const dst = try self.storeSlice(m, 2);
+                    writeLE(u16, dst, @truncate(@as(u64, @bitCast(v))));
+                },
+                .i64_store32 => |m| {
+                    const v = self.popI64();
+                    const dst = try self.storeSlice(m, 4);
+                    writeLE(u32, dst, @truncate(@as(u64, @bitCast(v))));
+                },
+
+                // memory size / grow
+                .memory_size => {
+                    const mem = try self.currentMemory();
+                    try self.push(.{ .i32 = @intCast(mem.data.len / store.PAGE_SIZE) });
+                },
+                .memory_grow => {
+                    const delta = self.popI32();
+                    const mem_addr = try self.currentMemAddr();
+                    const old: i32 = if (delta < 0)
+                        -1
+                    else if (try self.store.growMem(mem_addr, @intCast(delta))) |old_pages|
+                        @intCast(old_pages)
+                    else
+                        -1;
+                    try self.push(.{ .i32 = old });
+                },
 
                 // constant
                 .i32_const => |v| try self.stack.append(self.alloc, .{ .i32 = v }),
@@ -380,21 +512,20 @@ pub const Interpreter = struct {
                 const body = mod.bodies[w.func];
                 const code = try instr.decode(a, body.code);
                 const locals = try expandLocals(a, body, args);
-                const funcs = self.instances[w.module].funcs;
-                try self.pushFrame(code, locals, funcs, func.type.results.len);
+                try self.pushFrame(code, locals, self.instances[w.module], func.type.results.len);
             },
             .host => return error.Unimplemented,
         }
     }
 
-    fn pushFrame(self: *Interpreter, code: []const Instruction, locals: []Value, funcs: []const FuncAddr, result_arity: usize) Error!void {
+    fn pushFrame(self: *Interpreter, code: []const Instruction, locals: []Value, inst: *const Instance, result_arity: usize) Error!void {
         const ret_pc = self.pc;
         const control_base = self.controls.items.len;
         try self.frames.append(self.alloc, .{
             .code = code,
             .locals = locals,
             .ret_pc = ret_pc,
-            .funcs = funcs,
+            .inst = inst,
             .control_base = control_base,
         });
         try self.controls.append(self.alloc, .{
@@ -429,6 +560,37 @@ pub const Interpreter = struct {
             args[i] = self.stack.pop().?;
         }
         return args;
+    }
+
+    /// 現在のフレームのインスタンスが持つメモリアドレス（MVP では暗黙に 0 番）。
+    fn currentMemAddr(self: *Interpreter) Error!store.MemAddr {
+        const inst = self.frames.items[self.frames.items.len - 1].inst;
+        if (inst.mems.len == 0) return error.NoMemory;
+        return inst.mems[0];
+    }
+
+    /// 現在のフレームのインスタンスが持つメモリ（MVP では暗黙に 0 番）。
+    fn currentMemory(self: *Interpreter) Error!*store.MemInst {
+        return self.store.mem(try self.currentMemAddr());
+    }
+
+    /// load 用: アドレスを pop し、境界チェック済みの W バイトを返す。
+    fn loadSlice(self: *Interpreter, mem_arg: MemArg, comptime W: usize) Error![]const u8 {
+        const i = self.popI32();
+        const ea: u64 = @as(u64, @as(u32, @bitCast(i))) + @as(u64, mem_arg.offset);
+        const data = (try self.currentMemory()).data;
+        if (ea + W > data.len) return error.OutOfBoundsMemoryAccess;
+        return data[@intCast(ea)..][0..W];
+    }
+
+    /// store 用: アドレスを pop し、境界チェック済みの W バイトの書き込み先を返す。
+    /// 値（スタック先頭）は呼び出し側で先に pop する前提。
+    fn storeSlice(self: *Interpreter, mem_arg: MemArg, comptime W: usize) Error![]u8 {
+        const i = self.popI32();
+        const ea: u64 = @as(u64, @as(u32, @bitCast(i))) + @as(u64, mem_arg.offset);
+        const data = (try self.currentMemory()).data;
+        if (ea + W > data.len) return error.OutOfBoundsMemoryAccess;
+        return data[@intCast(ea)..][0..W];
     }
 
     /// 分岐を実行し、関数リターンなら呼び出し元へ復帰する。
@@ -705,6 +867,22 @@ fn zeroValue(t: ValType) Value {
     };
 }
 
+/// リトルエンディアンで符号なし整数 T を読み出す。
+fn readLE(comptime T: type, bytes: []const u8) T {
+    var result: T = 0;
+    inline for (0..@sizeOf(T)) |i| {
+        result |= @as(T, bytes[i]) << @intCast(i * 8);
+    }
+    return result;
+}
+
+/// リトルエンディアンで符号なし整数 T を書き込む。
+fn writeLE(comptime T: type, bytes: []u8, v: T) void {
+    inline for (0..@sizeOf(T)) |i| {
+        bytes[i] = @truncate(v >> @intCast(i * 8));
+    }
+}
+
 fn expandLocals(a: std.mem.Allocator, body: FunctionBody, args: []const Value) ![]Value {
     var total: usize = args.len;
     for (body.locals) |d| total += d.count;
@@ -896,13 +1074,12 @@ test "loop with counter and local" {
     //   local.get 0)
     const code = [_]u8{
         0x41, 0x00, 0x21, 0x00,
-        0x02, 0x40,
-        0x03, 0x40,
-        0x20, 0x00, 0x41, 0x01, 0x6A, 0x21, 0x00,
-        0x20, 0x00, 0x41, 0x05, 0x46, 0x0D, 0x01,
-        0x0C, 0x00,
-        0x0B, 0x0B,
-        0x20, 0x00,
+        0x02, 0x40, 0x03, 0x40,
+        0x20, 0x00, 0x41, 0x01,
+        0x6A, 0x21, 0x00, 0x20,
+        0x00, 0x41, 0x05, 0x46,
+        0x0D, 0x01, 0x0C, 0x00,
+        0x0B, 0x0B, 0x20, 0x00,
         0x0B,
     };
     const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = .i32 }};
@@ -1038,4 +1215,210 @@ test "recursive call computes factorial" {
     defer fx.deinit();
     const r = try fx.interp.invoke(fx.addrs[0], &.{.{ .i32 = 5 }});
     try testing.expectEqual(Value{ .i32 = 120 }, r[0]);
+}
+
+/// メモリ + グローバル + 1 関数のフィクスチャ。
+/// Store は testing.allocator（realloc 対応）、Module/Instance は arena。
+const MemFixture = struct {
+    arena: std.heap.ArenaAllocator,
+    store: *Store,
+    interp: Interpreter,
+    mem_addr: store.MemAddr,
+    global_addrs: []const store.GlobalAddr,
+
+    fn deinit(self: *MemFixture) void {
+        self.interp.deinit();
+        self.store.deinit();
+        testing.allocator.destroy(self.store);
+        self.arena.deinit();
+    }
+};
+
+fn makeMemFixture(
+    comptime params: []const ValType,
+    comptime results: []const ValType,
+    code: []const u8,
+    mem_type: module.MemType,
+    globals: []const store.GlobalInst,
+) !MemFixture {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const st = try testing.allocator.create(Store);
+    errdefer testing.allocator.destroy(st);
+    st.* = Store.init(testing.allocator);
+
+    const mem_addr = try st.allocateMem(mem_type);
+
+    const global_addrs = try a.alloc(store.GlobalAddr, globals.len);
+    for (globals, 0..) |g, i| {
+        global_addrs[i] = try st.allocateGlobal(g);
+    }
+
+    const ft = module.FuncType{ .params = params, .results = results };
+    const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+
+    const types = try a.alloc(module.FuncType, 1);
+    types[0] = ft;
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = &.{}, .code = try a.dupe(u8, code) };
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const inst = try a.create(Instance);
+    const ifuncs = try a.alloc(FuncAddr, 1);
+    ifuncs[0] = func_addr;
+    const imems = try a.alloc(store.MemAddr, 1);
+    imems[0] = mem_addr;
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = imems,
+        .globals = global_addrs,
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const interp = Interpreter.init(testing.allocator, st, modules, instances);
+    return .{ .arena = arena, .store = st, .interp = interp, .mem_addr = mem_addr, .global_addrs = global_addrs };
+}
+
+const noMax = module.Limits{ .min = 1, .max = null };
+
+test "global.get reads global value" {
+    // global 0 = i32 42 (immutable); global.get 0
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x23, 0x00, 0x0B }, .{ .limits = noMax }, &.{
+        .{ .value = .{ .i32 = 42 }, .mutable = false },
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "global.set writes mutable global" {
+    // global 0 = i32 0 (mutable); i32.const 7; global.set 0; global.get 0
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x07, 0x24, 0x00, 0x23, 0x00, 0x0B }, .{ .limits = noMax }, &.{
+        .{ .value = .{ .i32 = 0 }, .mutable = true },
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "global.set on immutable traps" {
+    // global 0 = i32 0 (immutable); i32.const 7; global.set 0
+    var fx = try makeMemFixture(&.{}, &.{}, &.{ 0x41, 0x07, 0x24, 0x00, 0x0B }, .{ .limits = noMax }, &.{
+        .{ .value = .{ .i32 = 0 }, .mutable = false },
+    });
+    defer fx.deinit();
+    try testing.expectError(error.ImmutableGlobal, fx.interp.invoke(0, &.{}));
+}
+
+test "i32 store then load round trip" {
+    // i32.const 0; i32.const 42; i32.store; i32.const 0; i32.load
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x00, 0x41, 0x2A, 0x36, 0x00, 0x00, 0x41, 0x00, 0x28, 0x00, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "i32.load8_s sign extends" {
+    // 先頭 1 バイトに 0xFF を書き込み、i32.const 0; i32.load8_s で -1 を読む
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x00, 0x2C, 0x00, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    fx.store.mem(fx.mem_addr).data[0] = 0xFF;
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
+}
+
+test "memory.size returns page count" {
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x3F, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "memory.grow grows memory and returns old size" {
+    // i32.const 1; memory.grow
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x01, 0x40, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    try testing.expectEqual(@as(usize, 2 * store.PAGE_SIZE), fx.store.mem(fx.mem_addr).data.len);
+}
+
+test "memory.grow beyond max returns -1" {
+    // max = 2 ページ; i32.const 10; memory.grow は失敗して -1
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x0A, 0x40, 0x00, 0x0B }, .{ .limits = .{ .min = 1, .max = 2 } }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
+    try testing.expectEqual(@as(usize, 1 * store.PAGE_SIZE), fx.store.mem(fx.mem_addr).data.len);
+}
+
+test "i64 store then load round trip" {
+    // i32.const 0; i64.const 42; i64.store; i32.const 0; i64.load
+    var fx = try makeMemFixture(&.{}, &.{.i64}, &.{ 0x41, 0x00, 0x42, 0x2A, 0x37, 0x00, 0x00, 0x41, 0x00, 0x29, 0x00, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i64 = 42 }, r[0]);
+}
+
+test "i32.load8_u zero extends" {
+    // 先頭 1 バイトに 0xFF を書き込み、i32.load8_u で 255 を読む
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x00, 0x2D, 0x00, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    fx.store.mem(fx.mem_addr).data[0] = 0xFF;
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 255 }, r[0]);
+}
+
+test "i32.load16_s sign extends" {
+    // 2 バイトに 0xFF を書き込み、i32.load16_s で -1 を読む
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x00, 0x2E, 0x00, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    fx.store.mem(fx.mem_addr).data[0] = 0xFF;
+    fx.store.mem(fx.mem_addr).data[1] = 0xFF;
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
+}
+
+test "i32.store16 truncates to low 16 bits" {
+    // i32.const 0; i32.const -1; i32.store16; i32.const 0; i32.load => 0x0000FFFF
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x00, 0x41, 0x7F, 0x3B, 0x00, 0x00, 0x41, 0x00, 0x28, 0x00, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 65535 }, r[0]);
+}
+
+test "load out of bounds traps" {
+    // i32.const -1 (0xFFFFFFFF); i32.load => 境界外
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x7F, 0x28, 0x00, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    try testing.expectError(error.OutOfBoundsMemoryAccess, fx.interp.invoke(0, &.{}));
+}
+
+test "memory.grow negative delta returns -1" {
+    // i32.const -1; memory.grow
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x7F, 0x40, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
 }
