@@ -1,10 +1,25 @@
-//! WASI preview1 (`wasi_snapshot_preview1`) の型と実行時状態。
+//! WASI preview1 (`wasi_snapshot_preview1`) の型・実行時状態・host 関数。
 //!
-//! host 関数そのものは別途追加していく。ここでは仕様で定義される型
-//! （errno 等）と、host 関数が `userdata` 経由で共有する `WasiCtx` を
-//! 提供する。
+//! 現時点では「hello world を動かす最小セット」を実装する。ファイル
+//! システム（path_*）、ソケット、poll 等は後続マイルストーンで追加する。
+//!
+//! host 関数は `userdata` 経由で `WasiCtx` を共有する。呼び出し側の線形
+//! メモリは `HostCtx.memory` として渡される。境界外ポインタは仕様どおり
+//! trap（`error.OutOfBoundsMemoryAccess`）する。
 
 const std = @import("std");
+const interp = @import("interp.zig");
+const store = @import("store.zig");
+const value = @import("value.zig");
+const module = @import("module.zig");
+
+const HostCtx = interp.HostCtx;
+const HostFunc = interp.HostFunc;
+const Error = interp.Error;
+const Value = value.Value;
+const FuncType = module.FuncType;
+const ValType = value.ValType;
+const Store = store.Store;
 
 /// WASI のエラーコード。witx の `(enum (@witx tag u16) ...)` は
 /// POSIX とは独立した「宣言順の連番」である点に注意（success = 0）。
@@ -107,6 +122,9 @@ pub const WasiCtx = struct {
     stderr: std.ArrayList(u8),
     /// proc_exit がセットする終了コード。
     exit_code: ?u32 = null,
+    /// random_get 用の PRNG 状態（呼び出しごとに前進し、同一シーケンスの
+    /// 繰り返しを防ぐ）。TODO: OS のエントロピー源でシードする。
+    prng: std.Random.DefaultPrng,
 
     pub fn init(alloc: std.mem.Allocator, args: []const []const u8, environ: []const []const u8) WasiCtx {
         return .{
@@ -115,6 +133,7 @@ pub const WasiCtx = struct {
             .environ = environ,
             .stdout = .empty,
             .stderr = .empty,
+            .prng = std.Random.DefaultPrng.init(0x9E37_79B9_7F4A_7C15),
         };
     }
 
@@ -124,9 +143,341 @@ pub const WasiCtx = struct {
     }
 };
 
+/// host 関数のインデックス（`hostFuncs` が返す配列の添字）。
+/// import 名（`wasi_snapshot_preview1.<name>`）と 1:1 対応し、
+/// `std.meta.stringToEnum(Fn, name)` で解決できる。
+pub const Fn = enum {
+    args_get,
+    args_sizes_get,
+    environ_get,
+    environ_sizes_get,
+    clock_res_get,
+    clock_time_get,
+    fd_close,
+    fd_fdstat_get,
+    fd_read,
+    fd_seek,
+    fd_tell,
+    fd_write,
+    fd_prestat_get,
+    fd_prestat_dir_name,
+    proc_exit,
+    random_get,
+    sched_yield,
+};
+
+// ---- メモリ/ヘルパ ----
+
+fn wasiCtx(ctx: HostCtx) *WasiCtx {
+    return @ptrCast(@alignCast(ctx.userdata.?));
+}
+
+fn mem(ctx: HostCtx) Error![]u8 {
+    return ctx.memory orelse error.NoMemory;
+}
+
+/// 生の u32 ポインタ値を検証済みオフセットへ変換する（負値は巨大 u32 と
+/// なり境界外になるため自然に trap する）。
+fn u32Off(raw: u32, m: []u8, n: usize) Error!usize {
+    const off: usize = raw;
+    if (off + n > m.len) return error.OutOfBoundsMemoryAccess;
+    return off;
+}
+
+fn ptrOff(v: Value, m: []u8, n: usize) Error!usize {
+    return u32Off(@bitCast(v.i32), m, n);
+}
+
+fn readLE(comptime T: type, b: []const u8) T {
+    var r: T = 0;
+    inline for (0..@sizeOf(T)) |i| r |= @as(T, b[i]) << @intCast(i * 8);
+    return r;
+}
+
+fn writeLE(comptime T: type, b: []u8, v: T) void {
+    inline for (0..@sizeOf(T)) |i| b[i] = @truncate(v >> @intCast(i * 8));
+}
+
+fn readU32(m: []u8, off: usize) Error!u32 {
+    if (off + 4 > m.len) return error.OutOfBoundsMemoryAccess;
+    return readLE(u32, m[off..][0..4]);
+}
+
+fn writeU32(m: []u8, off: usize, v: u32) Error!void {
+    if (off + 4 > m.len) return error.OutOfBoundsMemoryAccess;
+    writeLE(u32, m[off..][0..4], v);
+}
+
+fn writeU64(m: []u8, off: usize, v: u64) Error!void {
+    if (off + 8 > m.len) return error.OutOfBoundsMemoryAccess;
+    writeLE(u64, m[off..][0..8], v);
+}
+
+fn readU64(m: []u8, off: usize) Error!u64 {
+    if (off + 8 > m.len) return error.OutOfBoundsMemoryAccess;
+    return readLE(u64, m[off..][0..8]);
+}
+
+fn ok(results: []Value) void {
+    results[0] = .{ .i32 = 0 };
+}
+
+fn errno(results: []Value, e: Errno) void {
+    results[0] = .{ .i32 = @intFromEnum(e) };
+}
+
+fn ft(params: []const ValType, results: []const ValType) FuncType {
+    return .{ .params = params, .results = results };
+}
+
+// ---- host 関数 ----
+
+fn argsGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const w = wasiCtx(ctx);
+    const argv_off = try ptrOff(args[0], m, w.args.len * 4);
+    var buf_size: usize = 0;
+    for (w.args) |a| buf_size += a.len + 1;
+    const buf_off = try ptrOff(args[1], m, buf_size);
+    var cursor = buf_off;
+    for (w.args, 0..) |a, i| {
+        try writeU32(m, argv_off + i * 4, @intCast(cursor));
+        @memcpy(m[cursor..][0..a.len], a);
+        m[cursor + a.len] = 0;
+        cursor += a.len + 1;
+    }
+    ok(results);
+}
+
+fn argsSizesGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const w = wasiCtx(ctx);
+    const off = try ptrOff(args[0], m, 8);
+    var argc: u32 = 0;
+    var buf_size: u32 = 0;
+    for (w.args) |a| {
+        argc += 1;
+        buf_size += @intCast(a.len + 1);
+    }
+    try writeU32(m, off, argc);
+    try writeU32(m, off + 4, buf_size);
+    ok(results);
+}
+
+fn environGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const w = wasiCtx(ctx);
+    const env_off = try ptrOff(args[0], m, w.environ.len * 4);
+    var buf_size: usize = 0;
+    for (w.environ) |e| buf_size += e.len + 1;
+    const buf_off = try ptrOff(args[1], m, buf_size);
+    var cursor = buf_off;
+    for (w.environ, 0..) |e, i| {
+        try writeU32(m, env_off + i * 4, @intCast(cursor));
+        @memcpy(m[cursor..][0..e.len], e);
+        m[cursor + e.len] = 0;
+        cursor += e.len + 1;
+    }
+    ok(results);
+}
+
+fn environSizesGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const w = wasiCtx(ctx);
+    const off = try ptrOff(args[0], m, 8);
+    var count: u32 = 0;
+    var buf_size: u32 = 0;
+    for (w.environ) |e| {
+        count += 1;
+        buf_size += @intCast(e.len + 1);
+    }
+    try writeU32(m, off, count);
+    try writeU32(m, off + 4, buf_size);
+    ok(results);
+}
+
+fn clockResGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const id: u32 = @bitCast(args[0].i32);
+    const off = try ptrOff(args[1], m, 8);
+    switch (id) {
+        // TODO: 実クロックの分解能を返す（現状は固定 1ns）。
+        0, 1, 2, 3 => try writeU64(m, off, 1),
+        else => return errno(results, .inval),
+    }
+    ok(results);
+}
+
+fn clockTimeGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const id: u32 = @bitCast(args[0].i32);
+    const off = try ptrOff(args[2], m, 8);
+    switch (id) {
+        // TODO: 実際の時刻（realtime = エポックからのナノ秒等）を返す。
+        // 現状は 0 を返す（hello world では clock を使わないため十分）。
+        0, 1, 2, 3 => try writeU64(m, off, 0),
+        else => return errno(results, .inval),
+    }
+    ok(results);
+}
+
+fn fdClose(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    const fd: u32 = @bitCast(args[0].i32);
+    if (fd > 2) return errno(results, .badf);
+    ok(results);
+}
+
+fn fdFdstatGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const fd: u32 = @bitCast(args[0].i32);
+    const off = try ptrOff(args[1], m, 24);
+    if (fd > 2) return errno(results, .badf);
+    // fdstat: fs_filetype(u8) / pad / fs_flags(u16) / pad / rights_base(u64) / rights_inheriting(u64)
+    @memset(m[off..][0..24], 0);
+    m[off] = 2; // filetype = character_device
+    try writeU64(m, off + 8, std.math.maxInt(u64));
+    try writeU64(m, off + 16, std.math.maxInt(u64));
+    ok(results);
+}
+
+fn fdRead(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const fd: u32 = @bitCast(args[0].i32);
+    if (fd != 0) return errno(results, .badf);
+    // stdin は未実装（EOF）。
+    const nread_off = try ptrOff(args[3], m, 4);
+    try writeU32(m, nread_off, 0);
+    ok(results);
+}
+
+fn fdSeek(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    const fd: u32 = @bitCast(args[0].i32);
+    if (fd > 2) return errno(results, .badf);
+    // stdio は文字デバイスなのでシーク不可。
+    return errno(results, .spipe);
+}
+
+fn fdTell(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    const fd: u32 = @bitCast(args[0].i32);
+    if (fd > 2) return errno(results, .badf);
+    return errno(results, .spipe);
+}
+
+fn fdWrite(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const w = wasiCtx(ctx);
+    const fd: u32 = @bitCast(args[0].i32);
+    const iovs_len: usize = @as(u32, @bitCast(args[2].i32));
+    const iovs_off = try ptrOff(args[1], m, iovs_len * 8);
+    const nwritten_off = try ptrOff(args[3], m, 4);
+
+    const out = switch (fd) {
+        1 => &w.stdout,
+        2 => &w.stderr,
+        else => return errno(results, .badf),
+    };
+
+    var written: usize = 0;
+    for (0..iovs_len) |i| {
+        const base = iovs_off + i * 8;
+        const buf: u32 = try readU32(m, base);
+        const buf_len: usize = try readU32(m, base + 4);
+        const buf_off = try u32Off(buf, m, buf_len);
+        try out.appendSlice(w.alloc, m[buf_off..][0..buf_len]);
+        written += buf_len;
+    }
+    try writeU32(m, nwritten_off, @intCast(written));
+    ok(results);
+}
+
+fn fdPrestatGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    _ = args;
+    // preopen は無いので常に badf（wasi-libc は fd 3 の問い合わせで停止する）。
+    errno(results, .badf);
+}
+
+fn fdPrestatDirName(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    _ = args;
+    errno(results, .badf);
+}
+
+fn procExit(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = results;
+    const w = wasiCtx(ctx);
+    w.exit_code = @bitCast(args[0].i32);
+    return error.ProcExit;
+}
+
+fn randomGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const m = try mem(ctx);
+    const w = wasiCtx(ctx);
+    const len: usize = @as(u32, @bitCast(args[1].i32));
+    const off = try ptrOff(args[0], m, len);
+    w.prng.random().bytes(m[off..][0..len]);
+    ok(results);
+}
+
+fn schedYield(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    _ = args;
+    ok(results);
+}
+
+/// WASI host 関数のレジストリを `Fn` の宣言順で返す。
+/// 各要素の `userdata` は `ctx` に束縛される。
+pub fn hostFuncs(ctx: *WasiCtx) [std.meta.fields(Fn).len]HostFunc {
+    return .{
+        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = argsGet },
+        .{ .type = ft(&.{.i32}, &.{.i32}), .userdata = ctx, .func = argsSizesGet },
+        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = environGet },
+        .{ .type = ft(&.{.i32}, &.{.i32}), .userdata = ctx, .func = environSizesGet },
+        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = clockResGet },
+        .{ .type = ft(&.{ .i32, .i64, .i32 }, &.{.i32}), .userdata = ctx, .func = clockTimeGet },
+        .{ .type = ft(&.{.i32}, &.{.i32}), .userdata = ctx, .func = fdClose },
+        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdFdstatGet },
+        .{ .type = ft(&.{ .i32, .i32, .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdRead },
+        .{ .type = ft(&.{ .i32, .i64, .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdSeek },
+        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdTell },
+        .{ .type = ft(&.{ .i32, .i32, .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdWrite },
+        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdPrestatGet },
+        .{ .type = ft(&.{ .i32, .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdPrestatDirName },
+        .{ .type = ft(&.{.i32}, &.{}), .userdata = ctx, .func = procExit },
+        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = randomGet },
+        .{ .type = ft(&.{}, &.{.i32}), .userdata = ctx, .func = schedYield },
+    };
+}
+
 // ---- テスト ----
 
 const testing = std.testing;
+
+const TestFixture = struct {
+    st: Store,
+    w: WasiCtx,
+    mem: [256]u8,
+
+    fn init() TestFixture {
+        return .{
+            .st = Store.init(testing.allocator),
+            .w = WasiCtx.init(testing.allocator, &.{ "prog", "arg1" }, &.{"A=1"}),
+            .mem = [_]u8{0} ** 256,
+        };
+    }
+
+    fn deinit(self: *TestFixture) void {
+        self.w.deinit();
+        self.st.deinit();
+    }
+
+    fn ctx(self: *TestFixture) HostCtx {
+        return .{ .store = &self.st, .memory = &self.mem, .userdata = &self.w };
+    }
+};
 
 test "errno values are sequential" {
     // 全 77 値を検証。この列挙値は ABI に見えるので、並びや番号の
@@ -146,4 +497,134 @@ test "WasiCtx init and deinit" {
     try testing.expectEqualStrings("A=1", ctx.environ[0]);
     try testing.expectEqual(@as(usize, 0), ctx.stdout.items.len);
     try testing.expect(ctx.exit_code == null);
+}
+
+test "hostFuncs order matches Fn enum" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    const funcs = hostFuncs(&f.w);
+    const expected = [_]*const fn (HostCtx, []const Value, []Value) Error!void{
+        argsGet,      argsSizesGet,     environGet, environSizesGet,
+        clockResGet,  clockTimeGet,     fdClose,    fdFdstatGet,
+        fdRead,       fdSeek,           fdTell,     fdWrite,
+        fdPrestatGet, fdPrestatDirName, procExit,   randomGet,
+        schedYield,
+    };
+    try testing.expectEqual(@as(usize, expected.len), funcs.len);
+    for (expected, 0..) |fptr, i| {
+        try testing.expectEqual(fptr, funcs[i].func);
+    }
+}
+
+test "fd_fdstat_get writes fdstat layout" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    try fdFdstatGet(f.ctx(), &.{ .{ .i32 = 1 }, .{ .i32 = 0 } }, &results);
+    try testing.expectEqual(@as(i32, 0), results[0].i32);
+    // filetype(u8)@0=character_device(2), pad@1, flags(u16)@2=0, pad@4..8,
+    // rights_base(u64)@8=all, rights_inheriting(u64)@16=all。
+    try testing.expectEqual(@as(u8, 2), f.mem[0]);
+    try testing.expectEqual(@as(u8, 0), f.mem[1]);
+    try testing.expectEqual(@as(u8, 0), f.mem[2]);
+    try testing.expectEqual(@as(u8, 0), f.mem[3]);
+    try testing.expectEqual(@as(u8, 0), f.mem[4]);
+    try testing.expectEqual(@as(u8, 0), f.mem[7]);
+    try testing.expectEqual(std.math.maxInt(u64), try readU64(&f.mem, 8));
+    try testing.expectEqual(std.math.maxInt(u64), try readU64(&f.mem, 16));
+}
+
+test "fd_write writes to stdout buffer" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    // iovs を mem[0..8] に置き、データ "hi\n" を mem[16..19] に置く。
+    try writeU32(&f.mem, 0, 16); // iovec[0].buf
+    try writeU32(&f.mem, 4, 3); // iovec[0].buf_len
+    @memcpy(f.mem[16..19], "hi\n");
+    var results: [1]Value = undefined;
+    try fdWrite(f.ctx(), &.{ .{ .i32 = 1 }, .{ .i32 = 0 }, .{ .i32 = 1 }, .{ .i32 = 8 } }, &results);
+    try testing.expectEqual(@as(i32, 0), results[0].i32);
+    try testing.expectEqualStrings("hi\n", f.w.stdout.items);
+    try testing.expectEqual(@as(u32, 3), try readU32(&f.mem, 8)); // nwritten
+}
+
+test "fd_write to stderr and bad fd" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    try writeU32(&f.mem, 0, 16);
+    try writeU32(&f.mem, 4, 1);
+    f.mem[16] = 'x';
+    var results: [1]Value = undefined;
+    try fdWrite(f.ctx(), &.{ .{ .i32 = 2 }, .{ .i32 = 0 }, .{ .i32 = 1 }, .{ .i32 = 8 } }, &results);
+    try testing.expectEqualStrings("x", f.w.stderr.items);
+
+    try fdWrite(f.ctx(), &.{ .{ .i32 = 9 }, .{ .i32 = 0 }, .{ .i32 = 1 }, .{ .i32 = 8 } }, &results);
+    try testing.expectEqual(@as(i32, @intFromEnum(Errno.badf)), results[0].i32);
+}
+
+test "args_sizes_get and args_get round-trip" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    try argsSizesGet(f.ctx(), &.{.{ .i32 = 0 }}, &results);
+    try testing.expectEqual(@as(u32, 2), try readU32(&f.mem, 0)); // argc
+    try testing.expectEqual(@as(u32, 10), try readU32(&f.mem, 4)); // "prog\0" + "arg1\0"
+
+    // argv 配列を mem[0..8]、バッファを mem[16..] に置く。
+    try argsGet(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 16 } }, &results);
+    try testing.expectEqual(@as(u32, 16), try readU32(&f.mem, 0)); // argv[0]
+    try testing.expectEqual(@as(u32, 21), try readU32(&f.mem, 4)); // argv[1]
+    try testing.expectEqualStrings("prog", f.mem[16..20]);
+    try testing.expectEqualStrings("arg1", f.mem[21..25]);
+}
+
+test "environ_sizes_get and environ_get round-trip" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    try environSizesGet(f.ctx(), &.{.{ .i32 = 0 }}, &results);
+    try testing.expectEqual(@as(u32, 1), try readU32(&f.mem, 0));
+    try testing.expectEqual(@as(u32, 4), try readU32(&f.mem, 4)); // "A=1\0"
+
+    try environGet(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 16 } }, &results);
+    try testing.expectEqual(@as(u32, 16), try readU32(&f.mem, 0));
+    try testing.expectEqualStrings("A=1", f.mem[16..19]);
+}
+
+test "random_get fills the buffer" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    try randomGet(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 32 } }, &results);
+    try testing.expectEqual(@as(i32, 0), results[0].i32);
+    // 32 バイトが全て 0 である確率は無視できるほど小さい。
+    var all_zero = true;
+    for (f.mem[0..32]) |b| {
+        if (b != 0) all_zero = false;
+    }
+    try testing.expect(!all_zero);
+
+    // 2 回目の呼び出しは別のシーケンスを返す（PRNG 状態が前進する）。
+    const first = f.mem[0..32].*;
+    try randomGet(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 32 } }, &results);
+    try testing.expect(!std.mem.eql(u8, &first, f.mem[0..32]));
+}
+
+test "proc_exit sets exit code and signals ProcExit" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    try testing.expectError(error.ProcExit, procExit(f.ctx(), &.{.{ .i32 = 42 }}, &results));
+    try testing.expectEqual(@as(?u32, 42), f.w.exit_code);
+}
+
+test "out-of-bounds pointer traps" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    // iovs ポインタが境界外（mem.len = 256）。
+    try testing.expectError(
+        error.OutOfBoundsMemoryAccess,
+        fdWrite(f.ctx(), &.{ .{ .i32 = 1 }, .{ .i32 = 1000 }, .{ .i32 = 1 }, .{ .i32 = 0 } }, &results),
+    );
 }

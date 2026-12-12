@@ -42,6 +42,9 @@ pub const Error = error{
     IndirectCallTypeMismatch,
     /// ホスト関数インデックスがレジストリの範囲を超えている。
     InvalidHostFuncIndex,
+    /// ホスト関数がプロセス終了を要求した（WASI の proc_exit 等）。
+    /// 終了コードはホスト環境（WASI では WasiCtx.exit_code）に保存される。
+    ProcExit,
 } || std.mem.Allocator.Error || instr.Error;
 
 /// ホスト関数に渡す呼び出しコンテキスト。
