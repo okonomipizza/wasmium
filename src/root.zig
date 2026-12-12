@@ -10,6 +10,7 @@ pub const store = @import("store.zig");
 pub const instr = @import("instr.zig");
 pub const interp = @import("interp.zig");
 pub const instance = @import("instance.zig");
+pub const wasi = @import("wasi.zig");
 
 /// This is a documentation comment to explain the `printAnotherMessage` function below.
 ///
