@@ -1,6 +1,9 @@
 # Local notes / architecture decisions (not tracked by git/jj)
 docs/
 
+# Draft implementation plans (temporary, never committed)
+.plans/
+
 # Zig build artifacts
 .zig-cache/
 zig-out/
