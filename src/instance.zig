@@ -27,6 +27,12 @@ pub const Error = error{
     InvalidTableIndex,
     /// グローバル初期化式が不正（const 式以外の命令）。
     InvalidConstExpr,
+    /// 要素セグメントの適用先となるテーブル 0 が存在しない。
+    NoTable,
+    /// 要素セグメントがテーブルの範囲を超える。
+    ElemOutOfBounds,
+    /// 要素セグメントのオフセット式が i32 以外を返した。
+    ElemOffsetNotI32,
 } || std.mem.Allocator.Error || reader.Error;
 
 /// 解決済みの外部値（インポート解決結果・エクスポートの指し先）。
@@ -174,9 +180,27 @@ pub fn instantiate(
         globals[count] = try st.allocateGlobal(.{ .value = v, .mutable = g.type.mutable });
     }
 
-    // 定義テーブルを割り当てる（初期要素は null。elem セグメント適用は後回し）。
+    // 定義テーブルを割り当てる（初期要素は null）。
     for (m.tables, 0..) |tt, i| {
         tables[imported_tables + i] = try st.allocateTable(tt);
+    }
+
+    // 要素セグメントを適用する（MVP: テーブル 0 へのアクティブセグメント）。
+    // この時点で全グローバルが初期化済みなので、オフセット式は任意のグローバルを参照できる。
+    for (m.elems) |elem| {
+        if (tables.len == 0) return error.NoTable;
+        const offset_val = try evalConstExpr(st, globals, globals.len, elem.offset);
+        const offset: u32 = switch (offset_val) {
+            .i32 => |x| @bitCast(x), // 負値は巨大な u32 になり、後続の境界チェックで弾く
+            else => return error.ElemOffsetNotI32,
+        };
+        const table = st.table(tables[0]);
+        const base: usize = @intCast(offset);
+        if (base + elem.funcs.len > table.elements.len) return error.ElemOutOfBounds;
+        for (elem.funcs, 0..) |fidx, k| {
+            if (fidx >= funcs.len) return error.InvalidFuncIndex;
+            table.elements[base + k] = funcs[fidx];
+        }
     }
 
     // エクスポートを解決する。
@@ -354,6 +378,27 @@ test "instantiate global evaluates const initializer" {
     try testing.expect(st.global(inst.globals[0]).mutable);
 }
 
+test "instantiate global.get references earlier global" {
+    // (module (global i32 (i32.const 7)) (global i32 (global.get 0)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x0B, 0x02,
+        0x7F, 0x00, 0x41, 0x07, 0x0B, // global 0: i32.const 7
+        0x7F, 0x00, 0x23, 0x00, 0x0B, // global 1: global.get 0
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 2), inst.globals.len);
+    try testing.expectEqual(Value{ .i32 = 7 }, st.global(inst.globals[1]).value);
+}
+
 test "instantiate table is allocated and mapped" {
     // (module (table 1 funcref))
     const bytes = [_]u8{
@@ -374,13 +419,15 @@ test "instantiate table is allocated and mapped" {
     try testing.expect(st.table(inst.tables[0]).elements[0] == null);
 }
 
-test "instantiate global.get references earlier global" {
-    // (module (global i32 (i32.const 7)) (global i32 (global.get 0)))
+test "instantiate applies elem segment to table" {
+    // (module (type (func)) (func) (table 1 funcref) (elem (i32.const 0) 0))
     const bytes = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-        0x06, 0x0B, 0x02,
-        0x7F, 0x00, 0x41, 0x07, 0x0B, // global 0: i32.const 7
-        0x7F, 0x00, 0x23, 0x00, 0x0B, // global 1: global.get 0
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1 (type 0)
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1, funcref, min 1
+        0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x01, 0x00, // elem: [0] at offset 0
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B, // code
     };
     var d = try decodeBytes(&bytes);
     defer d.deinit();
@@ -391,8 +438,75 @@ test "instantiate global.get references earlier global" {
     var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
     defer inst.deinit(testing.allocator);
 
-    try testing.expectEqual(@as(usize, 2), inst.globals.len);
-    try testing.expectEqual(Value{ .i32 = 7 }, st.global(inst.globals[1]).value);
+    try testing.expectEqual(@as(usize, 1), inst.tables.len);
+    try testing.expectEqual(inst.funcs[0], st.table(inst.tables[0]).elements[0].?);
+}
+
+test "instantiate elem segment out of bounds" {
+    // table min 1 に対して offset 1 の要素セグメントは範囲外
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+        0x01, 0x00,
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table min 1
+        0x09, 0x07, 0x01, 0x00, 0x41, 0x01, 0x0B, 0x01, 0x00, // elem: offset 1, [0]
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.ElemOutOfBounds, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+}
+
+test "instantiate elem without table traps" {
+    // (module (elem (i32.const 0) 0)) — テーブルなし
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x01,
+        0x00,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.NoTable, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+}
+
+test "instantiate elem non-i32 offset traps" {
+    // (module (table 1 funcref) (elem (i64.const 0) 0)) — オフセットが i64
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1, funcref, min 1
+        0x09, 0x07, 0x01, 0x00, 0x42, 0x00, 0x0B, 0x01, 0x00, // elem: offset i64.const 0
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.ElemOffsetNotI32, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+}
+
+test "instantiate elem invalid func index traps" {
+    // (module (table 1 funcref) (elem (i32.const 0) 5)) — 関数なしで funcidx 5
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, 0x09, 0x07,
+        0x01, 0x00, 0x41, 0x00, 0x0B, 0x01, 0x05,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.InvalidFuncIndex, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
 }
 
 test "instantiate import is resolved in order" {

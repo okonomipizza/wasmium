@@ -84,10 +84,17 @@ pub const FunctionBody = struct {
     code: []const u8,
 };
 
+/// 要素セグメント（MVP のアクティブ形式 flag 0 のみ）。
+/// テーブル 0 の `offset`（const 式）から `funcs`（関数インデックス）を並べる。
+pub const Elem = struct {
+    offset: []const u8,
+    funcs: []const u32,
+};
+
 /// デコード済みモジュールの静的表現。
 ///
 /// 各スライスはデコーダに渡したアロケータが所有する。
-/// element / data / data count / tag セクションは後で追加する。
+/// data / data count / tag セクションは後で追加する。
 pub const Module = struct {
     types: []const FuncType,
     imports: []const Import,
@@ -100,13 +107,15 @@ pub const Module = struct {
     start: ?u32,
     /// 各関数のボディ（code セクション）。`funcs` と同数・同順。
     bodies: []const FunctionBody,
+    /// 要素セグメント（elem セクション）。
+    elems: []const Elem,
 };
 
 const testing = std.testing;
 
 test "FuncType eql" {
-    const t1 = FuncType{ .params = &.{ .i32, .i64 }, .results = &.{ .i32 } };
-    const t2 = FuncType{ .params = &.{ .i32, .i64 }, .results = &.{ .i32 } };
+    const t1 = FuncType{ .params = &.{ .i32, .i64 }, .results = &.{.i32} };
+    const t2 = FuncType{ .params = &.{ .i32, .i64 }, .results = &.{.i32} };
     const t3 = FuncType{ .params = &.{ .i32, .i64 }, .results = &.{} };
     try testing.expect(t1.eql(t2));
     try testing.expect(!t1.eql(t3));

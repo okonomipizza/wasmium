@@ -18,6 +18,7 @@ const Export = module.Export;
 const Global = module.Global;
 const LocalDecl = module.LocalDecl;
 const FunctionBody = module.FunctionBody;
+const Elem = module.Elem;
 
 pub const Error = error{
     InvalidMagic,
@@ -30,6 +31,7 @@ pub const Error = error{
     InvalidLimitsFlag,
     UnsupportedTableElemType,
     InvalidConstExpr,
+    UnsupportedElemKind,
     NameNotUtf8,
     InvalidValueType,
 } || reader.Error || std.mem.Allocator.Error;
@@ -54,6 +56,7 @@ pub const Decoder = struct {
     exports: std.ArrayList(Export),
     start: ?u32,
     bodies: std.ArrayList(FunctionBody),
+    elems: std.ArrayList(Elem),
 
     pub fn init(alloc: std.mem.Allocator, bytes: []const u8) Decoder {
         return .{
@@ -68,6 +71,7 @@ pub const Decoder = struct {
             .exports = .empty,
             .start = null,
             .bodies = .empty,
+            .elems = .empty,
         };
     }
 
@@ -94,7 +98,8 @@ pub const Decoder = struct {
                 6 => try self.readGlobalSection(&sr),
                 7 => try self.readExportSection(&sr),
                 8 => try self.readStartSection(&sr),
-                // element(9) / data(11) / data count(12) / tag(13): 後回しでスキップ
+                // data(11) / data count(12) / tag(13): 後回しでスキップ
+                9 => try self.readElemSection(&sr),
                 10 => try self.readCodeSection(&sr),
                 else => {},
             }
@@ -110,6 +115,7 @@ pub const Decoder = struct {
             .exports = try self.exports.toOwnedSlice(self.alloc),
             .start = self.start,
             .bodies = try self.bodies.toOwnedSlice(self.alloc),
+            .elems = try self.elems.toOwnedSlice(self.alloc),
         };
     }
 
@@ -198,6 +204,28 @@ pub const Decoder = struct {
 
     fn readStartSection(self: *Decoder, sr: *Reader) Error!void {
         self.start = try sr.readUleb32();
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readElemSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            const flags = try sr.readUleb32();
+            // MVP は flag 0（アクティブ・table 0・オフセット const 式 + funcidx 列）のみ。
+            // その他の形式（passive/declarative/式形式）は参照型・bulk memory と共に後回し。
+            switch (flags) {
+                0 => {
+                    const offset = try self.readConstExpr(sr);
+                    const n = try sr.readUleb32();
+                    const funcs = try self.alloc.alloc(u32, n);
+                    for (funcs) |*f| {
+                        f.* = try sr.readUleb32();
+                    }
+                    try self.elems.append(self.alloc, .{ .offset = offset, .funcs = funcs });
+                },
+                else => return error.UnsupportedElemKind,
+            }
+        }
         if (!sr.eof()) return error.SectionSizeMismatch;
     }
 
@@ -378,4 +406,26 @@ test "decode rejects invalid magic" {
 test "decode rejects unsupported version" {
     const bytes = [_]u8{ 0x00, 0x61, 0x73, 0x6D, 0x02, 0x00, 0x00, 0x00 };
     try testing.expectError(error.UnsupportedVersion, decodeWith(&bytes));
+}
+
+test "decode elem section (active, flag 0)" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x01, 0x00, // elem: 1, flag 0, i32.const 0, [0]
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.elems.len);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x00, 0x0B }, m.elems[0].offset);
+    try testing.expectEqual(@as(usize, 1), m.elems[0].funcs.len);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].funcs[0]);
+}
+
+test "decode rejects unsupported elem kind" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x09, 0x04, 0x01, 0x01, 0x00, 0x00, // elem: 1, flag 1 (passive)
+    };
+    try testing.expectError(error.UnsupportedElemKind, decodeWith(&bytes));
 }
