@@ -4,6 +4,7 @@ const value = @import("value.zig");
 
 const FuncType = module.FuncType;
 const MemType = module.MemType;
+const TableType = module.TableType;
 const Value = value.Value;
 
 /// Store 内の各インスタンスを指すアドレス。
@@ -14,6 +15,7 @@ const Value = value.Value;
 pub const FuncAddr = u32;
 pub const MemAddr = u32;
 pub const GlobalAddr = u32;
+pub const TableAddr = u32;
 
 /// wasm のメモリページサイズ（64 KiB）。
 pub const PAGE_SIZE: u64 = 65536;
@@ -49,17 +51,24 @@ pub const GlobalInst = struct {
     mutable: bool,
 };
 
+/// テーブルインスタンス。`elements` は関数アドレス（null は未初期化）。
+pub const TableInst = struct {
+    type: TableType,
+    elements: []?FuncAddr,
+};
+
 /// 実行時の状態をまとめた直列化可能なデータ構造。
 ///
 /// すべての相互参照はインデックス（アドレス）で行い、生ポインタを
 /// 保持しない。これが snapshot / 分散の土台になる。
 ///
-/// テーブル・要素・データは参照型の導入時に追加する。
+/// 要素・データセグメントの適用は参照型の導入時に追加する。
 pub const Store = struct {
     alloc: std.mem.Allocator,
     funcs: std.ArrayList(FuncInst),
     mems: std.ArrayList(MemInst),
     globals: std.ArrayList(GlobalInst),
+    tables: std.ArrayList(TableInst),
 
     pub fn init(alloc: std.mem.Allocator) Store {
         return .{
@@ -67,17 +76,22 @@ pub const Store = struct {
             .funcs = .empty,
             .mems = .empty,
             .globals = .empty,
+            .tables = .empty,
         };
     }
 
-    /// 所有する全メモリ（メモリデータ・各リスト）を解放する。
+    /// 所有する全メモリ（メモリデータ・テーブル要素・各リスト）を解放する。
     pub fn deinit(self: *Store) void {
         for (self.mems.items) |m| {
             self.alloc.free(m.data);
         }
+        for (self.tables.items) |t| {
+            self.alloc.free(t.elements);
+        }
         self.mems.deinit(self.alloc);
         self.funcs.deinit(self.alloc);
         self.globals.deinit(self.alloc);
+        self.tables.deinit(self.alloc);
     }
 
     /// 関数インスタンスを追加し、そのアドレスを返す。
@@ -102,6 +116,17 @@ pub const Store = struct {
         return @intCast(self.globals.items.len - 1);
     }
 
+    /// テーブルインスタンスを追加し、そのアドレスを返す。
+    /// 最小サイズぶんの null 要素を確保する。
+    pub fn allocateTable(self: *Store, table_type: TableType) std.mem.Allocator.Error!TableAddr {
+        const min: usize = @intCast(table_type.limits.min);
+        const elements = try self.alloc.alloc(?FuncAddr, min);
+        errdefer self.alloc.free(elements);
+        @memset(elements, null);
+        try self.tables.append(self.alloc, .{ .type = table_type, .elements = elements });
+        return @intCast(self.tables.items.len - 1);
+    }
+
     pub fn func(self: *Store, addr: FuncAddr) *FuncInst {
         return &self.funcs.items[addr];
     }
@@ -112,6 +137,10 @@ pub const Store = struct {
 
     pub fn global(self: *Store, addr: GlobalAddr) *GlobalInst {
         return &self.globals.items[addr];
+    }
+
+    pub fn table(self: *Store, addr: TableAddr) *TableInst {
+        return &self.tables.items[addr];
     }
 
     /// メモリを delta ページ分拡張し、成功すれば旧サイズ（ページ数）を返す。
@@ -171,5 +200,18 @@ test "allocateMem creates zeroed data of min pages" {
     // すべてゼロで初期化されている。
     for (mem.data) |b| {
         try testing.expectEqual(@as(u8, 0), b);
+    }
+}
+
+test "allocateTable creates null elements of min size" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const t = try s.allocateTable(.{ .limits = .{ .min = 3, .max = null } });
+    try testing.expectEqual(@as(TableAddr, 0), t);
+    const table = s.table(t);
+    try testing.expectEqual(@as(usize, 3), table.elements.len);
+    for (table.elements) |e| {
+        try testing.expect(e == null);
     }
 }

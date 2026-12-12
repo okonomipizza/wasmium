@@ -10,14 +10,13 @@ const Value = value.Value;
 const FuncAddr = store.FuncAddr;
 const MemAddr = store.MemAddr;
 const GlobalAddr = store.GlobalAddr;
+const TableAddr = store.TableAddr;
 
 pub const Error = error{
     /// 解決済みインポートの個数が module.imports と一致しない。
     ImportCountMismatch,
     /// 解決済みインポートの種類が ImportDesc の種類と一致しない。
     ImportKindMismatch,
-    /// テーブルはまだ未対応（ref types 導入時に追加）。
-    TablesUnsupported,
     /// リファレンス型（ref.null / ref.func）の初期化子はまだ未対応。
     RefTypesUnsupported,
     /// リミット不正（min > max）。
@@ -25,16 +24,17 @@ pub const Error = error{
     InvalidTypeIndex,
     InvalidFuncIndex,
     InvalidGlobalIndex,
+    InvalidTableIndex,
     /// グローバル初期化式が不正（const 式以外の命令）。
     InvalidConstExpr,
 } || std.mem.Allocator.Error || reader.Error;
 
 /// 解決済みの外部値（インポート解決結果・エクスポートの指し先）。
-/// table は ref types 導入時に追加する。
 pub const Extern = union(enum) {
     func: FuncAddr,
     mem: MemAddr,
     global: GlobalAddr,
+    table: TableAddr,
 };
 
 /// 解決済みエクスポート（名前 → 外部値）。
@@ -52,6 +52,7 @@ pub const Instance = struct {
     funcs: []const FuncAddr,
     mems: []const MemAddr,
     globals: []const GlobalAddr,
+    tables: []const TableAddr,
     exports: []const ExportInst,
     /// start セクションの関数（存在すれば解決済みアドレス）。
     start: ?FuncAddr,
@@ -62,6 +63,7 @@ pub const Instance = struct {
         alloc.free(self.funcs);
         alloc.free(self.mems);
         alloc.free(self.globals);
+        alloc.free(self.tables);
         alloc.free(self.exports);
     }
 };
@@ -84,23 +86,29 @@ pub fn instantiate(
 ) Error!Instance {
     if (imports.len != m.imports.len) return error.ImportCountMismatch;
 
-    // 種類ごとにインポート数を数える（テーブルは未対応）。
+    // 種類ごとにインポート数を数える。
     var imported_funcs: usize = 0;
     var imported_mems: usize = 0;
     var imported_globals: usize = 0;
+    var imported_tables: usize = 0;
     for (m.imports) |imp| {
         switch (imp.desc) {
             .func => imported_funcs += 1,
             .mem => imported_mems += 1,
             .global => imported_globals += 1,
-            .table => return error.TablesUnsupported,
+            .table => imported_tables += 1,
         }
     }
 
-    // 定義メモリの min <= max を確認（メモリ確保の妥当性のため）。
+    // 定義メモリ/テーブルの min <= max を確認（確保の妥当性のため）。
     for (m.mems) |mt| {
         if (mt.limits.max) |max| {
             if (max < mt.limits.min) return error.InvalidLimits;
+        }
+    }
+    for (m.tables) |tt| {
+        if (tt.limits.max) |max| {
+            if (max < tt.limits.min) return error.InvalidLimits;
         }
     }
 
@@ -111,11 +119,14 @@ pub fn instantiate(
     errdefer alloc.free(mems);
     const globals = try alloc.alloc(GlobalAddr, imported_globals + m.globals.len);
     errdefer alloc.free(globals);
+    const tables = try alloc.alloc(TableAddr, imported_tables + m.tables.len);
+    errdefer alloc.free(tables);
 
     // インポートを順に解決（種類の整合を確認しつつマッピングへ書き込む）。
     var fi: usize = 0;
     var mi: usize = 0;
     var gi: usize = 0;
+    var ti: usize = 0;
     for (m.imports, imports) |imp, ext| {
         switch (imp.desc) {
             .func => {
@@ -133,7 +144,11 @@ pub fn instantiate(
                 globals[gi] = ext.global;
                 gi += 1;
             },
-            .table => return error.TablesUnsupported,
+            .table => {
+                if (std.meta.activeTag(ext) != .table) return error.ImportKindMismatch;
+                tables[ti] = ext.table;
+                ti += 1;
+            },
         }
     }
 
@@ -159,11 +174,16 @@ pub fn instantiate(
         globals[count] = try st.allocateGlobal(.{ .value = v, .mutable = g.type.mutable });
     }
 
+    // 定義テーブルを割り当てる（初期要素は null。elem セグメント適用は後回し）。
+    for (m.tables, 0..) |tt, i| {
+        tables[imported_tables + i] = try st.allocateTable(tt);
+    }
+
     // エクスポートを解決する。
     const exports = try alloc.alloc(ExportInst, m.exports.len);
     errdefer alloc.free(exports);
     for (m.exports, 0..) |e, i| {
-        exports[i] = .{ .name = e.name, .value = try resolveExport(funcs, mems, globals, e) };
+        exports[i] = .{ .name = e.name, .value = try resolveExport(funcs, mems, globals, tables, e) };
     }
 
     // start 関数を解決する。
@@ -176,6 +196,7 @@ pub fn instantiate(
         .funcs = funcs,
         .mems = mems,
         .globals = globals,
+        .tables = tables,
         .exports = exports,
         .start = start_addr,
     };
@@ -185,6 +206,7 @@ fn resolveExport(
     funcs: []const FuncAddr,
     mems: []const MemAddr,
     globals: []const GlobalAddr,
+    tables: []const TableAddr,
     e: module.Export,
 ) Error!Extern {
     return switch (e.desc) {
@@ -200,7 +222,10 @@ fn resolveExport(
             if (idx >= globals.len) return error.InvalidGlobalIndex;
             break :blk .{ .global = globals[idx] };
         },
-        .table => error.TablesUnsupported,
+        .table => |idx| blk: {
+            if (idx >= tables.len) return error.InvalidTableIndex;
+            break :blk .{ .table = tables[idx] };
+        },
     };
 }
 
@@ -329,6 +354,26 @@ test "instantiate global evaluates const initializer" {
     try testing.expect(st.global(inst.globals[0]).mutable);
 }
 
+test "instantiate table is allocated and mapped" {
+    // (module (table 1 funcref))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1, funcref, min 1
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.tables.len);
+    try testing.expectEqual(@as(usize, 1), st.table(inst.tables[0]).elements.len);
+    try testing.expect(st.table(inst.tables[0]).elements[0] == null);
+}
+
 test "instantiate global.get references earlier global" {
     // (module (global i32 (i32.const 7)) (global i32 (global.get 0)))
     const bytes = [_]u8{
@@ -380,8 +425,8 @@ test "instantiate export resolves to address" {
     // (module (func) (export "f" (func 0)))
     const bytes = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
-        0x03, 0x02, 0x01, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+        0x01, 0x00,
         0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00, // export "f" func 0
         0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,
     };
@@ -403,9 +448,8 @@ test "instantiate rejects import count mismatch" {
     // (module (func))
     const bytes = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
-        0x03, 0x02, 0x01, 0x00,
-        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+        0x01, 0x00, 0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,
     };
     var d = try decodeBytes(&bytes);
     defer d.deinit();

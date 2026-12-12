@@ -31,7 +31,15 @@ pub const Error = error{
     OutOfBoundsMemoryAccess,
     /// メモリ命令を実行したが、インスタンスがメモリを持たない。
     NoMemory,
-    /// 未実装（host 関数・間接呼び出しは順次追加）。
+    /// call_indirect の型インデックスがモジュールの型空間を超えている。
+    InvalidTypeIndex,
+    /// call_indirect のテーブルインデックスがインスタンスの table 空間を超えている。
+    InvalidTableIndex,
+    /// call_indirect の要素インデックスが境界外、または要素が null。
+    UndefinedElement,
+    /// call_indirect の実関数型が期待型と一致しない。
+    IndirectCallTypeMismatch,
+    /// 未実装（host 関数は順次追加）。
     Unimplemented,
 } || std.mem.Allocator.Error || instr.Error;
 
@@ -57,8 +65,10 @@ const Frame = struct {
     locals: []Value,
     /// 呼び出し元で再開する pc（ルートフレームでは 0 で未使用）。
     ret_pc: usize,
-    /// この関数を収容するインスタンス（call / global / memory の index 解決用）。
+    /// この関数を収容するインスタンス（call / global / memory / table の index 解決用）。
     inst: *const Instance,
+    /// この関数を含むモジュールのインデックス（call_indirect の型解決用）。
+    module_idx: u32,
     /// この関数の関数フレームを積む前の controls の高さ（リターン時に戻す）。
     control_base: usize,
 };
@@ -182,7 +192,27 @@ pub const Interpreter = struct {
                     const call_args = try self.popArgs(a, n);
                     try self.enterFunction(a, callee, call_args);
                 },
-                .call_indirect => return error.Unimplemented,
+                .call_indirect => |ci| {
+                    const frame = &self.frames.items[self.frames.items.len - 1];
+                    const mod = self.modules[frame.module_idx];
+                    if (ci.type_idx >= mod.types.len) return error.InvalidTypeIndex;
+                    const expected = mod.types[ci.type_idx];
+
+                    if (ci.table_idx >= frame.inst.tables.len) return error.InvalidTableIndex;
+                    const table = self.store.table(frame.inst.tables[ci.table_idx]);
+
+                    // 要素インデックスを pop（引数の上に積まれている）。
+                    const i = self.popI32();
+                    const idx: u32 = @bitCast(i);
+                    if (idx >= table.elements.len) return error.UndefinedElement;
+                    const callee = table.elements[idx] orelse return error.UndefinedElement;
+
+                    if (!self.store.func(callee).type.eql(expected)) return error.IndirectCallTypeMismatch;
+
+                    const n = expected.params.len;
+                    const call_args = try self.popArgs(a, n);
+                    try self.enterFunction(a, callee, call_args);
+                },
 
                 // parametric
                 .drop => _ = self.stack.pop(),
@@ -512,13 +542,13 @@ pub const Interpreter = struct {
                 const body = mod.bodies[w.func];
                 const code = try instr.decode(a, body.code);
                 const locals = try expandLocals(a, body, args);
-                try self.pushFrame(code, locals, self.instances[w.module], func.type.results.len);
+                try self.pushFrame(code, locals, self.instances[w.module], w.module, func.type.results.len);
             },
             .host => return error.Unimplemented,
         }
     }
 
-    fn pushFrame(self: *Interpreter, code: []const Instruction, locals: []Value, inst: *const Instance, result_arity: usize) Error!void {
+    fn pushFrame(self: *Interpreter, code: []const Instruction, locals: []Value, inst: *const Instance, module_idx: u32, result_arity: usize) Error!void {
         const ret_pc = self.pc;
         const control_base = self.controls.items.len;
         try self.frames.append(self.alloc, .{
@@ -526,6 +556,7 @@ pub const Interpreter = struct {
             .locals = locals,
             .ret_pc = ret_pc,
             .inst = inst,
+            .module_idx = module_idx,
             .control_base = control_base,
         });
         try self.controls.append(self.alloc, .{
@@ -1012,6 +1043,7 @@ fn makeFixture(comptime params: []const ValType, comptime results: []const ValTy
         .funcs = ifuncs,
         .mems = &.{},
         .globals = &.{},
+        .tables = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -1172,6 +1204,7 @@ fn makeCallFixture(comptime specs: []const struct {
         .funcs = addrs,
         .mems = &.{},
         .globals = &.{},
+        .tables = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -1290,6 +1323,7 @@ fn makeMemFixture(
         .funcs = ifuncs,
         .mems = imems,
         .globals = global_addrs,
+        .tables = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -1421,4 +1455,139 @@ test "memory.grow negative delta returns -1" {
     defer fx.deinit();
     const r = try fx.interp.invoke(0, &.{});
     try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
+}
+
+const TableFixture = struct {
+    arena: std.heap.ArenaAllocator,
+    interp: Interpreter,
+    addrs: []const FuncAddr,
+    table_addr: store.TableAddr,
+
+    fn deinit(self: *TableFixture) void {
+        self.interp.deinit();
+        self.arena.deinit();
+    }
+};
+
+/// call_indirect 用フィクスチャ。specs は makeCallFixture と同様に
+/// 各関数 i が型 i を使う。加えてサイズ table_size のテーブルを 1 つ
+/// 割り当て、インスタンスの tables[0] に対応付ける（要素は全て null）。
+fn makeTableFixture(
+    comptime specs: []const struct {
+        params: []const ValType,
+        results: []const ValType,
+        code: []const u8,
+    },
+    table_size: u64,
+) !TableFixture {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const n = specs.len;
+
+    const st = try a.create(Store);
+    st.* = Store.init(a);
+    const addrs = try a.alloc(FuncAddr, n);
+    const types = try a.alloc(module.FuncType, n);
+    const funcs = try a.alloc(u32, n);
+    const bodies = try a.alloc(FunctionBody, n);
+    for (0..n) |i| {
+        const ft = module.FuncType{ .params = specs[i].params, .results = specs[i].results };
+        types[i] = ft;
+        funcs[i] = @intCast(i);
+        addrs[i] = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = @intCast(i) } } });
+        bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
+    }
+
+    const table_addr = try st.allocateTable(.{ .limits = .{ .min = table_size, .max = null } });
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const inst = try a.create(Instance);
+    const itables = try a.alloc(store.TableAddr, 1);
+    itables[0] = table_addr;
+    inst.* = .{
+        .funcs = addrs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = itables,
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const interp = Interpreter.init(testing.allocator, st, modules, instances);
+    return .{ .arena = arena, .interp = interp, .addrs = addrs, .table_addr = table_addr };
+}
+
+test "call_indirect invokes function through table" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } }, // local.get 0; end
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0B } }, // i32.const 42; i32.const 0; call_indirect 0 0
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements[0] = fx.addrs[0];
+    const r = try fx.interp.invoke(fx.addrs[1], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "call_indirect type mismatch traps" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x07, 0x0B } }, // type 0: () -> i32
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x00, 0x11, 0x00, 0x00, 0x0B } }, // caller: i32.const 0; call_indirect 0 0
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } }, // type 2: (i32) -> i32 (mismatch)
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements[0] = fx.addrs[2];
+    try testing.expectError(error.IndirectCallTypeMismatch, fx.interp.invoke(fx.addrs[1], &.{}));
+}
+
+test "call_indirect null element traps" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } },
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0B } },
+    }, 1);
+    defer fx.deinit();
+    try testing.expectError(error.UndefinedElement, fx.interp.invoke(fx.addrs[1], &.{}));
+}
+
+test "call_indirect out of bounds element traps" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } },
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x41, 0x05, 0x11, 0x00, 0x00, 0x0B } }, // index 5
+    }, 1);
+    defer fx.deinit();
+    try testing.expectError(error.UndefinedElement, fx.interp.invoke(fx.addrs[1], &.{}));
+}
+
+test "call_indirect invalid type index traps" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } },
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x41, 0x00, 0x11, 0x02, 0x00, 0x0B } }, // call_indirect 2 0 (type 2 は存在しない)
+    }, 1);
+    defer fx.deinit();
+    try testing.expectError(error.InvalidTypeIndex, fx.interp.invoke(fx.addrs[1], &.{}));
+}
+
+test "call_indirect invalid table index traps" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } },
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x41, 0x00, 0x11, 0x00, 0x01, 0x0B } }, // call_indirect 0 1 (table 1 は存在しない)
+    }, 1);
+    defer fx.deinit();
+    try testing.expectError(error.InvalidTableIndex, fx.interp.invoke(fx.addrs[1], &.{}));
 }
