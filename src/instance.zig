@@ -1,0 +1,436 @@
+const std = @import("std");
+const store = @import("store.zig");
+const module = @import("module.zig");
+const value = @import("value.zig");
+const reader = @import("reader.zig");
+
+const Store = store.Store;
+const Module = module.Module;
+const Value = value.Value;
+const FuncAddr = store.FuncAddr;
+const MemAddr = store.MemAddr;
+const GlobalAddr = store.GlobalAddr;
+
+pub const Error = error{
+    /// 解決済みインポートの個数が module.imports と一致しない。
+    ImportCountMismatch,
+    /// 解決済みインポートの種類が ImportDesc の種類と一致しない。
+    ImportKindMismatch,
+    /// テーブルはまだ未対応（ref types 導入時に追加）。
+    TablesUnsupported,
+    /// リファレンス型（ref.null / ref.func）の初期化子はまだ未対応。
+    RefTypesUnsupported,
+    /// リミット不正（min > max）。
+    InvalidLimits,
+    InvalidTypeIndex,
+    InvalidFuncIndex,
+    InvalidGlobalIndex,
+    /// グローバル初期化式が不正（const 式以外の命令）。
+    InvalidConstExpr,
+} || std.mem.Allocator.Error || reader.Error;
+
+/// 解決済みの外部値（インポート解決結果・エクスポートの指し先）。
+/// table は ref types 導入時に追加する。
+pub const Extern = union(enum) {
+    func: FuncAddr,
+    mem: MemAddr,
+    global: GlobalAddr,
+};
+
+/// 解決済みエクスポート（名前 → 外部値）。
+pub const ExportInst = struct {
+    name: []const u8,
+    value: Extern,
+};
+
+/// モジュールのインスタンス化結果。
+///
+/// wasm の index 空間（インポートが先、定義が後）から Store 内の
+/// アドレスへのマッピングと、解決済みエクスポートを保持する。
+/// 実際の関数・メモリ・グローバルの本体は Store が所有する。
+pub const Instance = struct {
+    funcs: []const FuncAddr,
+    mems: []const MemAddr,
+    globals: []const GlobalAddr,
+    exports: []const ExportInst,
+    /// start セクションの関数（存在すれば解決済みアドレス）。
+    start: ?FuncAddr,
+
+    /// Instance 自身が `alloc` から確保したマッピング配列を解放する。
+    /// Store 内の本体は解放しない（Store の責務）。
+    pub fn deinit(self: *Instance, alloc: std.mem.Allocator) void {
+        alloc.free(self.funcs);
+        alloc.free(self.mems);
+        alloc.free(self.globals);
+        alloc.free(self.exports);
+    }
+};
+
+/// モジュールをインスタンス化する。
+///
+/// `imports` は `module.imports` と同数・同順の「解決済み」外部値。
+/// 名前照合・権限ラップは呼び出し側（Engine / permission 層）の責務とし、
+/// ここでは機械的な割当と index→address マッピングだけを行う。
+///
+/// `module_idx` は Engine が保持するモジュールリスト上のインデックス。
+/// `FuncInst.code.wasm.module` に記録され、Interpreter が対応する
+/// Module を引くために使う。
+pub fn instantiate(
+    alloc: std.mem.Allocator,
+    st: *Store,
+    module_idx: u32,
+    m: *const Module,
+    imports: []const Extern,
+) Error!Instance {
+    if (imports.len != m.imports.len) return error.ImportCountMismatch;
+
+    // 種類ごとにインポート数を数える（テーブルは未対応）。
+    var imported_funcs: usize = 0;
+    var imported_mems: usize = 0;
+    var imported_globals: usize = 0;
+    for (m.imports) |imp| {
+        switch (imp.desc) {
+            .func => imported_funcs += 1,
+            .mem => imported_mems += 1,
+            .global => imported_globals += 1,
+            .table => return error.TablesUnsupported,
+        }
+    }
+
+    // 定義メモリの min <= max を確認（メモリ確保の妥当性のため）。
+    for (m.mems) |mt| {
+        if (mt.limits.max) |max| {
+            if (max < mt.limits.min) return error.InvalidLimits;
+        }
+    }
+
+    // index→address のマッピング配列（フル index 空間）。
+    const funcs = try alloc.alloc(FuncAddr, imported_funcs + m.funcs.len);
+    errdefer alloc.free(funcs);
+    const mems = try alloc.alloc(MemAddr, imported_mems + m.mems.len);
+    errdefer alloc.free(mems);
+    const globals = try alloc.alloc(GlobalAddr, imported_globals + m.globals.len);
+    errdefer alloc.free(globals);
+
+    // インポートを順に解決（種類の整合を確認しつつマッピングへ書き込む）。
+    var fi: usize = 0;
+    var mi: usize = 0;
+    var gi: usize = 0;
+    for (m.imports, imports) |imp, ext| {
+        switch (imp.desc) {
+            .func => {
+                if (std.meta.activeTag(ext) != .func) return error.ImportKindMismatch;
+                funcs[fi] = ext.func;
+                fi += 1;
+            },
+            .mem => {
+                if (std.meta.activeTag(ext) != .mem) return error.ImportKindMismatch;
+                mems[mi] = ext.mem;
+                mi += 1;
+            },
+            .global => {
+                if (std.meta.activeTag(ext) != .global) return error.ImportKindMismatch;
+                globals[gi] = ext.global;
+                gi += 1;
+            },
+            .table => return error.TablesUnsupported,
+        }
+    }
+
+    // 定義関数を割り当てる。`func` は bodies への添字（定義関数のみ）。
+    for (m.funcs, 0..) |type_idx, i| {
+        if (type_idx >= m.types.len) return error.InvalidTypeIndex;
+        const addr = try st.allocateFunc(.{
+            .type = m.types[type_idx],
+            .code = .{ .wasm = .{ .module = module_idx, .func = @intCast(i) } },
+        });
+        funcs[imported_funcs + i] = addr;
+    }
+
+    // 定義メモリを割り当てる。
+    for (m.mems, 0..) |mt, i| {
+        mems[imported_mems + i] = try st.allocateMem(mt);
+    }
+
+    // 定義グローバルを割り当てる（初期化式を評価）。
+    for (m.globals, 0..) |g, i| {
+        const count = imported_globals + i; // 既に初期化済みのグローバル数
+        const v = try evalConstExpr(st, globals, count, g.init);
+        globals[count] = try st.allocateGlobal(.{ .value = v, .mutable = g.type.mutable });
+    }
+
+    // エクスポートを解決する。
+    const exports = try alloc.alloc(ExportInst, m.exports.len);
+    errdefer alloc.free(exports);
+    for (m.exports, 0..) |e, i| {
+        exports[i] = .{ .name = e.name, .value = try resolveExport(funcs, mems, globals, e) };
+    }
+
+    // start 関数を解決する。
+    const start_addr: ?FuncAddr = if (m.start) |s| blk: {
+        if (s >= funcs.len) return error.InvalidFuncIndex;
+        break :blk funcs[s];
+    } else null;
+
+    return .{
+        .funcs = funcs,
+        .mems = mems,
+        .globals = globals,
+        .exports = exports,
+        .start = start_addr,
+    };
+}
+
+fn resolveExport(
+    funcs: []const FuncAddr,
+    mems: []const MemAddr,
+    globals: []const GlobalAddr,
+    e: module.Export,
+) Error!Extern {
+    return switch (e.desc) {
+        .func => |idx| blk: {
+            if (idx >= funcs.len) return error.InvalidFuncIndex;
+            break :blk .{ .func = funcs[idx] };
+        },
+        .mem => |idx| blk: {
+            if (idx >= mems.len) return error.InvalidFuncIndex;
+            break :blk .{ .mem = mems[idx] };
+        },
+        .global => |idx| blk: {
+            if (idx >= globals.len) return error.InvalidGlobalIndex;
+            break :blk .{ .global = globals[idx] };
+        },
+        .table => error.TablesUnsupported,
+    };
+}
+
+/// グローバル初期化式（const 式）を評価する。
+///
+/// `globals` はフル index 空間のマッピング。`count` は「既に初期化済みの
+/// グローバル数」で、`global.get` が参照できるのはこれより小さい index のみ
+/// （後のグローバルはまだ値が確定していない）。
+fn evalConstExpr(
+    st: *Store,
+    globals: []const GlobalAddr,
+    count: usize,
+    bytes: []const u8,
+) Error!Value {
+    var r = reader.Reader.init(bytes);
+    var result: Value = .{ .i32 = 0 };
+    while (true) {
+        const op = try r.readByte();
+        switch (op) {
+            0x0B => return result, // end
+            0x41 => result = .{ .i32 = try r.readSleb32() },
+            0x42 => result = .{ .i64 = try r.readSleb64() },
+            0x43 => result = .{ .f32 = try readF32(&r) },
+            0x44 => result = .{ .f64 = try readF64(&r) },
+            0x23 => {
+                const idx = try r.readUleb32();
+                if (idx >= count) return error.InvalidGlobalIndex;
+                result = st.global(globals[idx]).value;
+            },
+            0xD0, 0xD2 => return error.RefTypesUnsupported, // ref.null / ref.func
+            else => return error.InvalidConstExpr,
+        }
+    }
+}
+
+fn readF32(r: *reader.Reader) !f32 {
+    const b = try r.readBytes(4);
+    return @bitCast(std.mem.readInt(u32, b[0..4], .little));
+}
+
+fn readF64(r: *reader.Reader) !f64 {
+    const b = try r.readBytes(8);
+    return @bitCast(std.mem.readInt(u64, b[0..8], .little));
+}
+
+// ---- テスト ----
+
+const testing = std.testing;
+
+const Decoded = struct {
+    arena: std.heap.ArenaAllocator,
+    module: Module,
+
+    fn deinit(self: *Decoded) void {
+        self.arena.deinit();
+    }
+};
+
+fn decodeBytes(bytes: []const u8) !Decoded {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const dec = @import("decoder.zig").Decoder;
+    var d = dec.init(arena.allocator(), bytes);
+    const m = try d.decode();
+    return .{ .arena = arena, .module = m };
+}
+
+test "instantiate defined function maps to wasm code address" {
+    // (module (func (result i32) i32.const 42))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, // type: () -> i32
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2A, 0x0B, // code
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.funcs.len);
+    const fa = inst.funcs[0];
+    try testing.expectEqual(store.Code{ .wasm = .{ .module = 0, .func = 0 } }, st.func(fa).code);
+}
+
+test "instantiate memory is allocated and zeroed" {
+    // (module (memory 1))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.mems.len);
+    try testing.expectEqual(@as(usize, store.PAGE_SIZE), st.mem(inst.mems[0]).data.len);
+}
+
+test "instantiate global evaluates const initializer" {
+    // (module (global (mut i32) (i32.const 42)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x06, 0x01, 0x7F, 0x01, 0x41, 0x2A, 0x0B, // global: mut i32, i32.const 42
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.globals.len);
+    try testing.expectEqual(Value{ .i32 = 42 }, st.global(inst.globals[0]).value);
+    try testing.expect(st.global(inst.globals[0]).mutable);
+}
+
+test "instantiate global.get references earlier global" {
+    // (module (global i32 (i32.const 7)) (global i32 (global.get 0)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x0B, 0x02,
+        0x7F, 0x00, 0x41, 0x07, 0x0B, // global 0: i32.const 7
+        0x7F, 0x00, 0x23, 0x00, 0x0B, // global 1: global.get 0
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 2), inst.globals.len);
+    try testing.expectEqual(Value{ .i32 = 7 }, st.global(inst.globals[1]).value);
+}
+
+test "instantiate import is resolved in order" {
+    // (module (import "m" "f" (func)) (func))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x02, 0x07, 0x01, 0x01, 0x6D, 0x01, 0x66, 0x00, 0x00, // import "m" "f" func type 0
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B, // code
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    // インポート解決済み値を 1 つ渡す（ホスト関数アドレス 7 を想定）。
+    const imports = [_]Extern{.{ .func = 7 }};
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &imports);
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 2), inst.funcs.len);
+    try testing.expectEqual(@as(FuncAddr, 7), inst.funcs[0]); // インポート
+    // 定義関数は 2 番目の index で、wasm コードを指す。
+    try testing.expectEqual(store.Code{ .wasm = .{ .module = 0, .func = 0 } }, st.func(inst.funcs[1]).code);
+}
+
+test "instantiate export resolves to address" {
+    // (module (func) (export "f" (func 0)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00, // export "f" func 0
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.exports.len);
+    try testing.expectEqualStrings("f", inst.exports[0].name);
+    try testing.expectEqual(inst.funcs[0], inst.exports[0].value.func);
+}
+
+test "instantiate rejects import count mismatch" {
+    // (module (func))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    // インポートが無いモジュールに余分なインポート値を渡す。
+    const imports = [_]Extern{.{ .func = 0 }};
+    try testing.expectError(error.ImportCountMismatch, instantiate(testing.allocator, &st, 0, &d.module, &imports));
+}
+
+test "instantiate rejects import kind mismatch" {
+    // (module (import "m" "g" (global i32)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x02, 0x08, 0x01, 0x01, 0x6D, 0x01, 0x67, 0x03, 0x7F, 0x00, // import global i32 immutable
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    // global を要求しているのに func を渡す。
+    const imports = [_]Extern{.{ .func = 0 }};
+    try testing.expectError(error.ImportKindMismatch, instantiate(testing.allocator, &st, 0, &d.module, &imports));
+}
