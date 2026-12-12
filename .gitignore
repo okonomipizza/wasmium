@@ -1,0 +1,6 @@
+# Local notes / architecture decisions (not tracked by git/jj)
+docs/
+
+# Zig build artifacts
+.zig-cache/
+zig-out/
