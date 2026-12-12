@@ -14,6 +14,7 @@ const Instance = instance.Instance;
 const Value = value.Value;
 const FuncAddr = store.FuncAddr;
 const FunctionBody = module.FunctionBody;
+const FuncType = module.FuncType;
 const ValType = value.ValType;
 
 pub const Error = error{
@@ -39,9 +40,21 @@ pub const Error = error{
     UndefinedElement,
     /// call_indirect の実関数型が期待型と一致しない。
     IndirectCallTypeMismatch,
-    /// 未実装（host 関数は順次追加）。
-    Unimplemented,
+    /// ホスト関数インデックスがレジストリの範囲を超えている。
+    InvalidHostFuncIndex,
 } || std.mem.Allocator.Error || instr.Error;
+
+/// ホスト関数（Engine 相当が保持するレジストリの 1 要素）。
+///
+/// `Code.host` はこのレジストリへのインデックス。関数ポインタは
+/// 直列化できないため、レジストリは Store には置かず Interpreter
+/// （将来は Engine）が保持する。
+pub const HostFunc = struct {
+    type: FuncType,
+    /// 実装。args は引数（type.params と同数）、results は type.results と
+    /// 同数の出力バッファ。トラップは error で返す。
+    func: *const fn (st: *Store, args: []const Value, results: []Value) Error!void,
+};
 
 /// 制御スタックの 1 フレーム（block / loop / if / 関数本体）。
 const Control = struct {
@@ -78,6 +91,7 @@ pub const Interpreter = struct {
     store: *Store,
     modules: []const *const Module,
     instances: []const *const Instance,
+    host_funcs: []const HostFunc,
 
     // 永続ランタイム状態（invoke ごとにリセットして再利用）
     stack: std.ArrayList(Value),
@@ -94,12 +108,14 @@ pub const Interpreter = struct {
         st: *Store,
         modules: []const *const Module,
         instances: []const *const Instance,
+        host_funcs: []const HostFunc,
     ) Interpreter {
         return .{
             .alloc = alloc,
             .store = st,
             .modules = modules,
             .instances = instances,
+            .host_funcs = host_funcs,
             .stack = .empty,
             .controls = .empty,
             .frames = .empty,
@@ -125,6 +141,12 @@ pub const Interpreter = struct {
         self.stack.clearRetainingCapacity();
         self.controls.clearRetainingCapacity();
         self.frames.clearRetainingCapacity();
+        // ホスト関数をルートで呼ぶ場合、enterFunction はフレームを積まず
+        // code/pc を書き換えない。前回の invoke（特にトラップ後）の
+        // ダングリングな code/pc/locals を残さないよう、ここでリセットする。
+        self.code = &.{};
+        self.locals = &.{};
+        self.pc = 0;
 
         const result_arity = self.store.func(func_addr).type.results.len;
 
@@ -544,7 +566,14 @@ pub const Interpreter = struct {
                 const locals = try expandLocals(a, body, args);
                 try self.pushFrame(code, locals, self.instances[w.module], w.module, func.type.results.len);
             },
-            .host => return error.Unimplemented,
+            .host => |idx| {
+                if (idx >= self.host_funcs.len) return error.InvalidHostFuncIndex;
+                // 結果の個数は FuncInst の型（invoke/call が使う唯一の情報源）に
+                // 揃える。レジストリ側の type は将来の検証用に保持する。
+                const results = try a.alloc(Value, func.type.results.len);
+                try self.host_funcs[idx].func(self.store, args, results);
+                try self.stack.appendSlice(self.alloc, results);
+            },
         }
     }
 
@@ -1055,7 +1084,7 @@ fn makeFixture(comptime params: []const ValType, comptime results: []const ValTy
     // Interpreter の永続状態（スタック・制御スタック）は arena ではなく
     // 安定したアロケータから確保する（arena を値返しすると allocator が
     // ダングリングになるため）。
-    const interp = Interpreter.init(testing.allocator, st, modules, instances);
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
     return .{ .arena = arena, .interp = interp };
 }
 
@@ -1215,7 +1244,7 @@ fn makeCallFixture(comptime specs: []const struct {
     const instances = try a.alloc(*const Instance, 1);
     instances[0] = inst;
 
-    const interp = Interpreter.init(testing.allocator, st, modules, instances);
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
     return .{ .arena = arena, .interp = interp, .addrs = addrs };
 }
 
@@ -1336,7 +1365,7 @@ fn makeMemFixture(
     const instances = try a.alloc(*const Instance, 1);
     instances[0] = inst;
 
-    const interp = Interpreter.init(testing.allocator, st, modules, instances);
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
     return .{ .arena = arena, .store = st, .interp = interp, .mem_addr = mem_addr, .global_addrs = global_addrs };
 }
 
@@ -1538,7 +1567,7 @@ fn makeTableFixture(
     const instances = try a.alloc(*const Instance, 1);
     instances[0] = inst;
 
-    const interp = Interpreter.init(testing.allocator, st, modules, instances);
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
     return .{ .arena = arena, .interp = interp, .addrs = addrs, .table_addr = table_addr };
 }
 
@@ -1635,7 +1664,7 @@ test "end-to-end: elem segment populates table used by call_indirect" {
     const instances = try a.alloc(*const Instance, 1);
     instances[0] = &inst;
 
-    var interp = Interpreter.init(testing.allocator, &st, modules, instances);
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &.{});
     defer interp.deinit();
 
     const r = try interp.invoke(inst.funcs[1], &.{});
@@ -1673,9 +1702,167 @@ test "end-to-end: data segment initializes memory read by i32.load" {
     const instances = try a.alloc(*const Instance, 1);
     instances[0] = &inst;
 
-    var interp = Interpreter.init(testing.allocator, &st, modules, instances);
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &.{});
     defer interp.deinit();
 
     const r = try interp.invoke(inst.funcs[0], &.{});
     try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+// ---- host 関数のテスト ----
+
+fn hostIdentity(st: *Store, args: []const Value, results: []Value) Error!void {
+    _ = st;
+    results[0] = args[0];
+}
+
+fn hostAdd(st: *Store, args: []const Value, results: []Value) Error!void {
+    _ = st;
+    results[0] = .{ .i32 = args[0].i32 + args[1].i32 };
+}
+
+test "invoke host function directly" {
+    const host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{.i32}, .results = &.{.i32} }, .func = hostIdentity },
+    };
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    const addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+    var interp = Interpreter.init(testing.allocator, &st, &.{}, &.{}, &host_funcs);
+    defer interp.deinit();
+    const r = try interp.invoke(addr, &.{.{ .i32 = 42 }});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "call host function from wasm" {
+    const host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} }, .func = hostAdd },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    const caller_addr = try st.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+
+    // Module は caller（type 0）のみ定義。host 関数はインポート扱いで
+    // Instance の func 空間（ifuncs）にのみ存在する。
+    const types = try a.alloc(FuncType, 1);
+    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = &.{}, .code = &.{ 0x41, 0x03, 0x41, 0x04, 0x10, 0x01, 0x0B } }; // i32.const 3; i32.const 4; call 1
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    // Instance の func 空間: [caller (wasm), host]。
+    const ifuncs = try a.alloc(FuncAddr, 2);
+    ifuncs[0] = caller_addr;
+    ifuncs[1] = host_addr;
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &host_funcs);
+    defer interp.deinit();
+
+    const r = try interp.invoke(caller_addr, &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "host invoke reuses interpreter after wasm trap" {
+    const host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{.i32}, .results = &.{.i32} }, .func = hostIdentity },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    const wasm_addr = try st.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+
+    const types = try a.alloc(FuncType, 1);
+    types[0] = .{ .params = &.{}, .results = &.{} };
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = &.{}, .code = &.{ 0x00, 0x0B } }; // unreachable; end
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const ifuncs = try a.alloc(FuncAddr, 2);
+    ifuncs[0] = wasm_addr;
+    ifuncs[1] = host_addr;
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &host_funcs);
+    defer interp.deinit();
+
+    try testing.expectError(error.Unreachable, interp.invoke(wasm_addr, &.{}));
+    const r = try interp.invoke(host_addr, &.{.{ .i32 = 42 }});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "invalid host function index traps" {
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    const addr = try st.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{} }, .code = .{ .host = 999 } });
+    var interp = Interpreter.init(testing.allocator, &st, &.{}, &.{}, &.{});
+    defer interp.deinit();
+    try testing.expectError(error.InvalidHostFuncIndex, interp.invoke(addr, &.{}));
 }
