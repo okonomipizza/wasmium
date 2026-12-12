@@ -135,12 +135,49 @@ pub fn build(b: *std.Build) void {
     // A run step that will run the second test executable.
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
+    // ---- Integration tests -------------------------------------------------
+    //
+    // テスト用プログラムは Zig で書き（testdata/*.zig）、ここで wasm32-wasi
+    // ターゲットへコンパイルする。成果物（.wasm）はリポジトリに含めず、
+    // ビルドのたびに生成して統合テストから読み込む。
+    const wasi_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+    });
+
+    const hw_wasm = b.addExecutable(.{
+        .name = "hw",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("testdata/hw.zig"),
+            .target = wasi_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+
+    // コンパイル済み wasm のパスを統合テストへ渡す。
+    const opts = b.addOptions();
+    opts.addOptionPath("hw_wasm_path", hw_wasm.getEmittedBin());
+
+    const integration_mod = b.createModule(.{
+        .root_source_file = b.path("test/integration.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "wasmium", .module = mod },
+        },
+    });
+    integration_mod.addOptions("build_options", opts);
+
+    const integration_tests = b.addTest(.{ .root_module = integration_mod });
+    const run_integration_tests = b.addRunArtifact(integration_tests);
+
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the two run steps do not depend on one another, this will
     // make the two of them run in parallel.
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_integration_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
