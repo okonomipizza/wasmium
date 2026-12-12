@@ -127,6 +127,23 @@ pub const Store = struct {
         return @intCast(self.tables.items.len - 1);
     }
 
+    /// インスタンス化が途中で失敗した際に、追加した関数/メモリ/グローバル/テーブルを
+    /// 指定の長さまで巻き戻す。余分なメモリデータとテーブル要素も解放する。
+    pub fn rollbackTo(
+        self: *Store,
+        funcs_len: usize,
+        mems_len: usize,
+        globals_len: usize,
+        tables_len: usize,
+    ) void {
+        for (self.mems.items[mems_len..]) |m| self.alloc.free(m.data);
+        for (self.tables.items[tables_len..]) |t| self.alloc.free(t.elements);
+        self.funcs.shrinkRetainingCapacity(funcs_len);
+        self.mems.shrinkRetainingCapacity(mems_len);
+        self.globals.shrinkRetainingCapacity(globals_len);
+        self.tables.shrinkRetainingCapacity(tables_len);
+    }
+
     pub fn func(self: *Store, addr: FuncAddr) *FuncInst {
         return &self.funcs.items[addr];
     }
@@ -214,4 +231,26 @@ test "allocateTable creates null elements of min size" {
     for (table.elements) |e| {
         try testing.expect(e == null);
     }
+}
+
+test "rollbackTo removes added entries" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    _ = try s.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    _ = try s.allocateMem(.{ .limits = .{ .min = 1, .max = null } });
+    _ = try s.allocateGlobal(.{ .value = .{ .i32 = 0 }, .mutable = false });
+    _ = try s.allocateTable(.{ .limits = .{ .min = 2, .max = null } });
+
+    try testing.expectEqual(@as(usize, 1), s.funcs.items.len);
+    try testing.expectEqual(@as(usize, 1), s.mems.items.len);
+    try testing.expectEqual(@as(usize, 1), s.globals.items.len);
+    try testing.expectEqual(@as(usize, 1), s.tables.items.len);
+
+    s.rollbackTo(0, 0, 0, 0);
+
+    try testing.expectEqual(@as(usize, 0), s.funcs.items.len);
+    try testing.expectEqual(@as(usize, 0), s.mems.items.len);
+    try testing.expectEqual(@as(usize, 0), s.globals.items.len);
+    try testing.expectEqual(@as(usize, 0), s.tables.items.len);
 }
