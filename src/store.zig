@@ -1,0 +1,160 @@
+const std = @import("std");
+const module = @import("module.zig");
+const value = @import("value.zig");
+
+const FuncType = module.FuncType;
+const MemType = module.MemType;
+const Value = value.Value;
+
+/// Store 内の各インスタンスを指すアドレス。
+///
+/// 生ポインタではなく整数インデックスにすることで、Store を
+/// 直列化可能（snapshot / 分散移送）かつコンパイラ非依存に保つ。
+/// 将来 JIT に差し替えてもこのアドレス体系は変わらない。
+pub const FuncAddr = u32;
+pub const MemAddr = u32;
+pub const GlobalAddr = u32;
+
+/// wasm のメモリページサイズ（64 KiB）。
+pub const PAGE_SIZE: u64 = 65536;
+
+/// 関数インスタンス。
+///
+/// `code` は「どこにコードがあるか」だけを保持し、命令列そのものは
+/// 持たない（命令デコードは Interpreter に委譲）。コード参照も
+/// インデックスなので直列化可能。
+pub const FuncInst = struct {
+    type: FuncType,
+    code: Code,
+};
+
+/// 関数コードの所在。
+pub const Code = union(enum) {
+    /// wasm 関数: `module` は Engine が保持するモジュールリストの
+    /// インデックス、`func` はそのモジュール内の関数インデックス。
+    wasm: struct { module: u32, func: u32 },
+    /// ホスト関数: Engine が保持するホスト関数レジストリのインデックス。
+    host: u32,
+};
+
+/// メモリインスタンス。`data` は Store が所有する生バイト列。
+pub const MemInst = struct {
+    type: MemType,
+    data: []u8,
+};
+
+/// グローバルインスタンス（現在値 + 可変性）。
+pub const GlobalInst = struct {
+    value: Value,
+    mutable: bool,
+};
+
+/// 実行時の状態をまとめた直列化可能なデータ構造。
+///
+/// すべての相互参照はインデックス（アドレス）で行い、生ポインタを
+/// 保持しない。これが snapshot / 分散の土台になる。
+///
+/// テーブル・要素・データは参照型の導入時に追加する。
+pub const Store = struct {
+    alloc: std.mem.Allocator,
+    funcs: std.ArrayList(FuncInst),
+    mems: std.ArrayList(MemInst),
+    globals: std.ArrayList(GlobalInst),
+
+    pub fn init(alloc: std.mem.Allocator) Store {
+        return .{
+            .alloc = alloc,
+            .funcs = .empty,
+            .mems = .empty,
+            .globals = .empty,
+        };
+    }
+
+    /// 所有する全メモリ（メモリデータ・各リスト）を解放する。
+    pub fn deinit(self: *Store) void {
+        for (self.mems.items) |m| {
+            self.alloc.free(m.data);
+        }
+        self.mems.deinit(self.alloc);
+        self.funcs.deinit(self.alloc);
+        self.globals.deinit(self.alloc);
+    }
+
+    /// 関数インスタンスを追加し、そのアドレスを返す。
+    pub fn allocateFunc(self: *Store, inst: FuncInst) std.mem.Allocator.Error!FuncAddr {
+        try self.funcs.append(self.alloc, inst);
+        return @intCast(self.funcs.items.len - 1);
+    }
+
+    /// メモリインスタンスを追加する。最小ページ数ぶんの
+    /// ゼロ初期化されたデータを確保する。
+    pub fn allocateMem(self: *Store, mem_type: MemType) std.mem.Allocator.Error!MemAddr {
+        const min_bytes: usize = @intCast(mem_type.limits.min * PAGE_SIZE);
+        const data = try self.alloc.alloc(u8, min_bytes);
+        @memset(data, 0);
+        try self.mems.append(self.alloc, .{ .type = mem_type, .data = data });
+        return @intCast(self.mems.items.len - 1);
+    }
+
+    /// グローバルインスタンスを追加し、そのアドレスを返す。
+    pub fn allocateGlobal(self: *Store, inst: GlobalInst) std.mem.Allocator.Error!GlobalAddr {
+        try self.globals.append(self.alloc, inst);
+        return @intCast(self.globals.items.len - 1);
+    }
+
+    pub fn func(self: *Store, addr: FuncAddr) *FuncInst {
+        return &self.funcs.items[addr];
+    }
+
+    pub fn mem(self: *Store, addr: MemAddr) *MemInst {
+        return &self.mems.items[addr];
+    }
+
+    pub fn global(self: *Store, addr: GlobalAddr) *GlobalInst {
+        return &self.globals.items[addr];
+    }
+};
+
+const testing = std.testing;
+
+test "allocate returns sequential addresses and access works" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const ft = FuncType{ .params = &.{}, .results = &.{.i32} };
+    const f0 = try s.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const f1 = try s.allocateFunc(.{ .type = ft, .code = .{ .host = 7 } });
+    try testing.expectEqual(@as(FuncAddr, 0), f0);
+    try testing.expectEqual(@as(FuncAddr, 1), f1);
+
+    try testing.expectEqual(@as(u32, 0), s.func(f0).code.wasm.func);
+    try testing.expectEqual(@as(u32, 7), s.func(f1).code.host);
+
+    const g0 = try s.allocateGlobal(.{ .value = .{ .i32 = 42 }, .mutable = true });
+    try testing.expectEqual(@as(GlobalAddr, 0), g0);
+    try testing.expectEqual(Value{ .i32 = 42 }, s.global(g0).value);
+    try testing.expect(s.global(g0).mutable);
+}
+
+test "global value can be mutated through the store" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const g = try s.allocateGlobal(.{ .value = .{ .i64 = 1 }, .mutable = true });
+    s.global(g).value = .{ .i64 = 99 };
+    try testing.expectEqual(Value{ .i64 = 99 }, s.global(g).value);
+}
+
+test "allocateMem creates zeroed data of min pages" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const mem_type = MemType{ .limits = .{ .min = 2, .max = null } };
+    const m = try s.allocateMem(mem_type);
+    const mem = s.mem(m);
+    try testing.expectEqual(@as(usize, 2 * 65536), mem.data.len);
+    // すべてゼロで初期化されている。
+    for (mem.data) |b| {
+        try testing.expectEqual(@as(u8, 0), b);
+    }
+}
