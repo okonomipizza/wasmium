@@ -12,6 +12,7 @@ pub const interp = @import("interp.zig");
 pub const instance = @import("instance.zig");
 pub const wasi = @import("wasi.zig");
 pub const engine = @import("engine.zig");
+pub const snapshot = @import("snapshot.zig");
 
 /// This is a documentation comment to explain the `printAnotherMessage` function below.
 ///

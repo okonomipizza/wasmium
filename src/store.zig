@@ -6,6 +6,7 @@ const FuncType = module.FuncType;
 const MemType = module.MemType;
 const TableType = module.TableType;
 const Value = value.Value;
+const ValType = value.ValType;
 
 /// Store 内の各インスタンスを指すアドレス。
 ///
@@ -63,12 +64,21 @@ pub const TableInst = struct {
 /// 保持しない。これが snapshot / 分散の土台になる。
 ///
 /// elem / data セグメントの適用は instantiate で行う。
+///
+/// 注意: `type_arena` を持つため、`Store` を値コピーすると二重解放になる。
+/// 常にポインタで保持し、複製が必要なら snapshot の serialize/deserialize を使うこと。
 pub const Store = struct {
     alloc: std.mem.Allocator,
     funcs: std.ArrayList(FuncInst),
     mems: std.ArrayList(MemInst),
     globals: std.ArrayList(GlobalInst),
     tables: std.ArrayList(TableInst),
+
+    /// デシリアライズ（snapshot 復元）で生成した `FuncInst.type` の
+    /// params/results を所有するための arena。通常運用では未使用
+    /// （type は Module アリーナ所有の借用スライスを指す）。
+    /// `deinit` で解放する。
+    type_arena: std.heap.ArenaAllocator,
 
     pub fn init(alloc: std.mem.Allocator) Store {
         return .{
@@ -77,10 +87,11 @@ pub const Store = struct {
             .mems = .empty,
             .globals = .empty,
             .tables = .empty,
+            .type_arena = std.heap.ArenaAllocator.init(alloc),
         };
     }
 
-    /// 所有する全メモリ（メモリデータ・テーブル要素・各リスト）を解放する。
+    /// 所有する全メモリ（メモリデータ・テーブル要素・各リスト・type_arena）を解放する。
     pub fn deinit(self: *Store) void {
         for (self.mems.items) |m| {
             self.alloc.free(m.data);
@@ -92,6 +103,18 @@ pub const Store = struct {
         self.funcs.deinit(self.alloc);
         self.globals.deinit(self.alloc);
         self.tables.deinit(self.alloc);
+        self.type_arena.deinit();
+    }
+
+    /// 関数型を `type_arena` から確保した所有スライスに複製する。
+    /// snapshot 復元時に、入力バッファを借用した `FuncType` を
+    /// Store 所有へ移すために使う。
+    pub fn dupeFuncType(self: *Store, ft: FuncType) std.mem.Allocator.Error!FuncType {
+        const a = self.type_arena.allocator();
+        return .{
+            .params = try a.dupe(ValType, ft.params),
+            .results = try a.dupe(ValType, ft.results),
+        };
     }
 
     /// 関数インスタンスを追加し、そのアドレスを返す。

@@ -171,6 +171,18 @@ pub fn build(b: *std.Build) void {
     const integration_tests = b.addTest(.{ .root_module = integration_mod });
     const run_integration_tests = b.addRunArtifact(integration_tests);
 
+    // src/snapshot.zig などは root.zig から re-export されるだけで宣言が
+    // 参照されないため、`mod_tests` の lazy analysis では test ブロックが
+    // 収集されない。単体テスト専用の test 実行を用意する（snapshot から
+    // store/module/value の test も推移的に実行される）。
+    const snapshot_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/snapshot.zig"),
+            .target = target,
+        }),
+    });
+    const run_snapshot_tests = b.addRunArtifact(snapshot_tests);
+
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the two run steps do not depend on one another, this will
     // make the two of them run in parallel.
@@ -178,6 +190,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_integration_tests.step);
+    test_step.dependOn(&run_snapshot_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
