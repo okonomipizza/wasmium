@@ -44,6 +44,25 @@ pub const Error = error{
     InvalidHostFuncIndex,
 } || std.mem.Allocator.Error || instr.Error;
 
+/// ホスト関数に渡す呼び出しコンテキスト。
+///
+/// 拡張ポイント: ホスト環境が追加で必要とする情報（権限、ノード ID、
+/// 割り込みフラグ等）はこの構造体のフィールドとして追加していく。
+pub const HostCtx = struct {
+    /// ランタイムのストア（メモリ・グローバルへのアクセス用）。
+    store: *Store,
+    /// 呼び出し側インスタンスの線形メモリ。ルート呼び出しやメモリ非保持時は null。
+    ///
+    /// 注意: このスライスは Store 内の実バッファへのエイリアスである。
+    /// ホスト関数がこのスライスを保持している間に store.growMem 等で
+    /// メモリを再確保（realloc）するとダングリングになるため、呼び出し中に
+    /// メモリを伸長してはならない。
+    memory: ?[]u8,
+    /// ホスト環境固有の状態。embedder が所有し、ホスト関数が具象型へ
+    /// キャストして解釈する（WASI では引数・環境変数・fd テーブル等）。
+    userdata: ?*anyopaque,
+};
+
 /// ホスト関数（Engine 相当が保持するレジストリの 1 要素）。
 ///
 /// `Code.host` はこのレジストリへのインデックス。関数ポインタは
@@ -51,9 +70,11 @@ pub const Error = error{
 /// （将来は Engine）が保持する。
 pub const HostFunc = struct {
     type: FuncType,
+    /// この関数に束縛する userdata（通常は同一ホスト環境の全関数で共有）。
+    userdata: ?*anyopaque = null,
     /// 実装。args は引数（type.params と同数）、results は type.results と
     /// 同数の出力バッファ。トラップは error で返す。
-    func: *const fn (st: *Store, args: []const Value, results: []Value) Error!void,
+    func: *const fn (ctx: HostCtx, args: []const Value, results: []Value) Error!void,
 };
 
 /// 制御スタックの 1 フレーム（block / loop / if / 関数本体）。
@@ -568,10 +589,15 @@ pub const Interpreter = struct {
             },
             .host => |idx| {
                 if (idx >= self.host_funcs.len) return error.InvalidHostFuncIndex;
+                const hf = self.host_funcs[idx];
                 // 結果の個数は FuncInst の型（invoke/call が使う唯一の情報源）に
                 // 揃える。レジストリ側の type は将来の検証用に保持する。
                 const results = try a.alloc(Value, func.type.results.len);
-                try self.host_funcs[idx].func(self.store, args, results);
+                try hf.func(.{
+                    .store = self.store,
+                    .memory = self.frameMemory(),
+                    .userdata = hf.userdata,
+                }, args, results);
                 try self.stack.appendSlice(self.alloc, results);
             },
         }
@@ -632,6 +658,15 @@ pub const Interpreter = struct {
     /// 現在のフレームのインスタンスが持つメモリ（MVP では暗黙に 0 番）。
     fn currentMemory(self: *Interpreter) Error!*store.MemInst {
         return self.store.mem(try self.currentMemAddr());
+    }
+
+    /// 現在のフレームのインスタンスが持つ線形メモリ（MVP では暗黙に 0 番）。
+    /// フレームが無い（ルート呼び出し）またはメモリを持たない場合は null。
+    fn frameMemory(self: *Interpreter) ?[]u8 {
+        if (self.frames.items.len == 0) return null;
+        const inst = self.frames.items[self.frames.items.len - 1].inst;
+        if (inst.mems.len == 0) return null;
+        return self.store.mem(inst.mems[0]).data;
     }
 
     /// load 用: アドレスを pop し、境界チェック済みの W バイトを返す。
@@ -1711,13 +1746,13 @@ test "end-to-end: data segment initializes memory read by i32.load" {
 
 // ---- host 関数のテスト ----
 
-fn hostIdentity(st: *Store, args: []const Value, results: []Value) Error!void {
-    _ = st;
+fn hostIdentity(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
     results[0] = args[0];
 }
 
-fn hostAdd(st: *Store, args: []const Value, results: []Value) Error!void {
-    _ = st;
+fn hostAdd(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
     results[0] = .{ .i32 = args[0].i32 + args[1].i32 };
 }
 
@@ -1865,4 +1900,182 @@ test "invalid host function index traps" {
     var interp = Interpreter.init(testing.allocator, &st, &.{}, &.{}, &.{});
     defer interp.deinit();
     try testing.expectError(error.InvalidHostFuncIndex, interp.invoke(addr, &.{}));
+}
+
+fn hostWriteI32(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = results;
+    const mem = ctx.memory orelse return error.NoMemory;
+    const off: usize = @intCast(@as(u32, @bitCast(args[0].i32)));
+    if (off + 4 > mem.len) return error.OutOfBoundsMemoryAccess;
+    writeLE(u32, mem[off..][0..4], @bitCast(args[1].i32));
+}
+
+fn hostAddWithBase(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    const base: *const i32 = @ptrCast(@alignCast(ctx.userdata.?));
+    results[0] = .{ .i32 = args[0].i32 + base.* };
+}
+
+test "host function accesses caller memory" {
+    const host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{ .i32, .i32 }, .results = &.{} }, .func = hostWriteI32 },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    const caller_addr = try st.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+    const mem_addr = try st.allocateMem(.{ .limits = .{ .min = 1, .max = null } });
+
+    const types = try a.alloc(FuncType, 1);
+    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{
+        .locals = &.{},
+        .code = &.{
+            0x41, 0x00, // i32.const 0 (offset)
+            0x41, 0x2A, // i32.const 42 (value)
+            0x10, 0x01, // call 1 (hostWriteI32)
+            0x41, 0x00, // i32.const 0 (addr)
+            0x28, 0x02, 0x00, // i32.load align=2 offset=0
+            0x0B, // end
+        },
+    };
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const ifuncs = try a.alloc(FuncAddr, 2);
+    ifuncs[0] = caller_addr;
+    ifuncs[1] = host_addr;
+    const imems = try a.alloc(store.MemAddr, 1);
+    imems[0] = mem_addr;
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = imems,
+        .globals = &.{},
+        .tables = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &host_funcs);
+    defer interp.deinit();
+
+    const r = try interp.invoke(caller_addr, &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "host function receives userdata" {
+    var base: i32 = 100;
+    const host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{.i32}, .results = &.{.i32} }, .userdata = @ptrCast(&base), .func = hostAddWithBase },
+    };
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    const addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+    var interp = Interpreter.init(testing.allocator, &st, &.{}, &.{}, &host_funcs);
+    defer interp.deinit();
+    const r = try interp.invoke(addr, &.{.{ .i32 = 1 }});
+    try testing.expectEqual(Value{ .i32 = 101 }, r[0]);
+}
+
+fn hostMemoryIsNull(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = args;
+    results[0] = .{ .i32 = if (ctx.memory == null) 1 else 0 };
+}
+
+test "host function sees null memory at root" {
+    const host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{}, .results = &.{.i32} }, .func = hostMemoryIsNull },
+    };
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    const addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+    var interp = Interpreter.init(testing.allocator, &st, &.{}, &.{}, &host_funcs);
+    defer interp.deinit();
+    const r = try interp.invoke(addr, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "host function sees null memory from memory-less caller" {
+    const host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{}, .results = &.{.i32} }, .func = hostMemoryIsNull },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    const caller_addr = try st.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+
+    const types = try a.alloc(FuncType, 1);
+    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = &.{}, .code = &.{ 0x10, 0x01, 0x0B } }; // call 1; end
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const ifuncs = try a.alloc(FuncAddr, 2);
+    ifuncs[0] = caller_addr;
+    ifuncs[1] = host_addr;
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &host_funcs);
+    defer interp.deinit();
+
+    const r = try interp.invoke(caller_addr, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
 }
