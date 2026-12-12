@@ -7,6 +7,7 @@ pub const reader = @import("reader.zig");
 pub const module = @import("module.zig");
 pub const decoder = @import("decoder.zig");
 pub const store = @import("store.zig");
+pub const instr = @import("instr.zig");
 
 /// This is a documentation comment to explain the `printAnotherMessage` function below.
 ///
