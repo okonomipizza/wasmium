@@ -3,11 +3,13 @@ const instr = @import("instr.zig");
 const store = @import("store.zig");
 const module = @import("module.zig");
 const value = @import("value.zig");
+const instance = @import("instance.zig");
 
 const Instruction = instr.Instruction;
 const BlockType = instr.BlockType;
 const Store = store.Store;
 const Module = module.Module;
+const Instance = instance.Instance;
 const Value = value.Value;
 const FuncAddr = store.FuncAddr;
 const FunctionBody = module.FunctionBody;
@@ -18,7 +20,9 @@ pub const Error = error{
     IntegerDivideByZero,
     IntegerOverflow,
     InvalidConversionToInteger,
-    /// 未実装（グローバル/メモリ/呼び出しはインスタンス化導入時に追加）。
+    /// 関数インデックスがインスタンスの func 空間を超えている。
+    InvalidFuncIndex,
+    /// 未実装（グローバル/メモリ/間接呼び出しは順次追加）。
     Unimplemented,
 } || std.mem.Allocator.Error || instr.Error;
 
@@ -35,27 +39,51 @@ const Control = struct {
     end_pc: usize,
 };
 
+/// 関数呼び出しの 1 フレーム（1 関数活性 = 1 フレーム）。
+/// ネストした呼び出しごとにスタックに積まれ、値スタックと制御スタックは
+/// 呼び出し元/先で共有される（引数・戻り値は値スタックを介して受け渡す）。
+const Frame = struct {
+    /// この関数のデコード済み命令（invoke の arena から割当）。
+    code: []const Instruction,
+    locals: []Value,
+    /// 呼び出し元で再開する pc（ルートフレームでは 0 で未使用）。
+    ret_pc: usize,
+    /// この関数を収容するインスタンスの func マッピング（call 解決用）。
+    funcs: []const FuncAddr,
+    /// この関数の関数フレームを積む前の controls の高さ（リターン時に戻す）。
+    control_base: usize,
+};
+
 pub const Interpreter = struct {
     alloc: std.mem.Allocator,
     store: *Store,
     modules: []const *const Module,
+    instances: []const *const Instance,
 
     // 永続ランタイム状態（invoke ごとにリセットして再利用）
     stack: std.ArrayList(Value),
     controls: std.ArrayList(Control),
+    frames: std.ArrayList(Frame),
 
     // 現在の関数（invoke ごとに arena から割当）
     code: []const Instruction,
     locals: []Value,
     pc: usize,
 
-    pub fn init(alloc: std.mem.Allocator, st: *Store, modules: []const *const Module) Interpreter {
+    pub fn init(
+        alloc: std.mem.Allocator,
+        st: *Store,
+        modules: []const *const Module,
+        instances: []const *const Instance,
+    ) Interpreter {
         return .{
             .alloc = alloc,
             .store = st,
             .modules = modules,
+            .instances = instances,
             .stack = .empty,
             .controls = .empty,
+            .frames = .empty,
             .code = &.{},
             .locals = &.{},
             .pc = 0,
@@ -65,6 +93,7 @@ pub const Interpreter = struct {
     pub fn deinit(self: *Interpreter) void {
         self.stack.deinit(self.alloc);
         self.controls.deinit(self.alloc);
+        self.frames.deinit(self.alloc);
     }
 
     /// 関数を実行し、戻り値（値スタック上のスライス）を返す。
@@ -76,34 +105,17 @@ pub const Interpreter = struct {
 
         self.stack.clearRetainingCapacity();
         self.controls.clearRetainingCapacity();
+        self.frames.clearRetainingCapacity();
 
-        const func = self.store.func(func_addr);
-        const result_arity = func.type.results.len;
-        switch (func.code) {
-            .wasm => |w| {
-                const mod = self.modules[w.module];
-                const body = mod.bodies[w.func];
-                self.code = try instr.decode(a, body.code);
-                self.locals = try expandLocals(a, body, args);
-            },
-            .host => return error.Unimplemented,
-        }
+        const result_arity = self.store.func(func_addr).type.results.len;
 
-        try self.controls.append(self.alloc, .{
-            .kind = .func,
-            .stack_base = 0,
-            .result_arity = result_arity,
-            .cont_pc = self.code.len,
-            .end_pc = 0,
-        });
-
-        try self.run();
+        try self.enterFunction(a, func_addr, args);
+        try self.run(a);
 
         return self.stack.items[self.stack.items.len - result_arity ..];
     }
 
-    fn run(self: *Interpreter) Error!void {
-        self.pc = 0;
+    fn run(self: *Interpreter, a: std.mem.Allocator) Error!void {
         while (true) {
             if (self.pc >= self.code.len) return;
             const insn = self.code[self.pc];
@@ -127,17 +139,19 @@ pub const Interpreter = struct {
                 .end => {
                     const c = self.controls.pop().?;
                     switch (c.kind) {
-                        .func => return,
+                        .func => {
+                            if (self.leaveFunction()) return;
+                        },
                         .loop => self.pc = c.cont_pc,
                         .block, .if_ => {},
                     }
                 },
                 .br => |l| {
-                    if (self.branch(l)) return;
+                    if (self.doBranch(l)) return;
                 },
                 .br_if => |l| {
                     if (self.stack.pop().?.i32 != 0) {
-                        if (self.branch(l)) return;
+                        if (self.doBranch(l)) return;
                     }
                 },
                 .br_table => |bt| {
@@ -146,13 +160,20 @@ pub const Interpreter = struct {
                         bt.labels[@intCast(i)]
                     else
                         bt.default;
-                    if (self.branch(l)) return;
+                    if (self.doBranch(l)) return;
                 },
                 .return_ => {
-                    _ = self.branch(@intCast(self.controls.items.len - 1));
-                    return;
+                    if (self.doBranch(@intCast(self.controls.items.len - 1))) return;
                 },
-                .call, .call_indirect => return error.Unimplemented,
+                .call => |func_idx| {
+                    const funcs = self.frames.items[self.frames.items.len - 1].funcs;
+                    if (func_idx >= funcs.len) return error.InvalidFuncIndex;
+                    const callee = funcs[func_idx];
+                    const n = self.store.func(callee).type.params.len;
+                    const call_args = try self.popArgs(a, n);
+                    try self.enterFunction(a, callee, call_args);
+                },
+                .call_indirect => return error.Unimplemented,
 
                 // parametric
                 .drop => _ = self.stack.pop(),
@@ -340,13 +361,81 @@ pub const Interpreter = struct {
         const arity = blockArity(bt);
         try self.controls.append(self.alloc, .{
             .kind = kind,
-            // ブロック入力は既にスタック上にあるので、入力分を差し引いた高さが
-            // 分岐時の「接頭部」になる。
-            .stack_base = self.stack.items.len - arity,
+            // MVP のブロックは入力を持たない。エントリ時点の値スタック高さが
+            // 分岐時の「接頭部」（ブロック外側の値）になる。
+            .stack_base = self.stack.items.len,
             .result_arity = arity,
             .cont_pc = cont_pc,
             .end_pc = end_pc,
         });
+    }
+
+    /// 関数を呼び出しフレームに積む。引数は既に値スタックから取り除かれて
+    /// いる（args として渡す）ことを前提とする。
+    fn enterFunction(self: *Interpreter, a: std.mem.Allocator, func_addr: FuncAddr, args: []const Value) Error!void {
+        const func = self.store.func(func_addr);
+        switch (func.code) {
+            .wasm => |w| {
+                const mod = self.modules[w.module];
+                const body = mod.bodies[w.func];
+                const code = try instr.decode(a, body.code);
+                const locals = try expandLocals(a, body, args);
+                const funcs = self.instances[w.module].funcs;
+                try self.pushFrame(code, locals, funcs, func.type.results.len);
+            },
+            .host => return error.Unimplemented,
+        }
+    }
+
+    fn pushFrame(self: *Interpreter, code: []const Instruction, locals: []Value, funcs: []const FuncAddr, result_arity: usize) Error!void {
+        const ret_pc = self.pc;
+        const control_base = self.controls.items.len;
+        try self.frames.append(self.alloc, .{
+            .code = code,
+            .locals = locals,
+            .ret_pc = ret_pc,
+            .funcs = funcs,
+            .control_base = control_base,
+        });
+        try self.controls.append(self.alloc, .{
+            .kind = .func,
+            .stack_base = self.stack.items.len,
+            .result_arity = result_arity,
+            .cont_pc = code.len,
+            .end_pc = 0,
+        });
+        self.code = code;
+        self.locals = locals;
+        self.pc = 0;
+    }
+
+    /// 現在のフレームを抜け、呼び出し元を復元する。ルートが戻ったら true。
+    fn leaveFunction(self: *Interpreter) bool {
+        const frame = self.frames.pop().?;
+        if (self.frames.items.len == 0) return true;
+        const parent = self.frames.items[self.frames.items.len - 1];
+        self.code = parent.code;
+        self.locals = parent.locals;
+        self.pc = frame.ret_pc;
+        return false;
+    }
+
+    /// 値スタックから n 個を「元の順序」で取り出す（引数取り出し用）。
+    fn popArgs(self: *Interpreter, a: std.mem.Allocator, n: usize) Error![]Value {
+        const args = try a.alloc(Value, n);
+        var i: usize = n;
+        while (i > 0) {
+            i -= 1;
+            args[i] = self.stack.pop().?;
+        }
+        return args;
+    }
+
+    /// 分岐を実行し、関数リターンなら呼び出し元へ復帰する。
+    /// invoke 全体が完了したら true を返す。
+    fn doBranch(self: *Interpreter, depth: u32) bool {
+        if (self.branch(depth)) return self.leaveFunction();
+        return false;
     }
 
     /// ラベル深度 depth への分岐。関数リターンなら true を返す。
@@ -709,7 +798,7 @@ fn makeFixture(comptime params: []const ValType, comptime results: []const ValTy
 
     const st = try a.create(Store);
     st.* = Store.init(a);
-    _ = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
 
     // Module の各スライスとバッキング配列はすべて arena に確保し、
     // makeFixture が返った後も有効なままにする（スタックローカルの
@@ -737,10 +826,24 @@ fn makeFixture(comptime params: []const ValType, comptime results: []const ValTy
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
 
+    // 関数 index→address マッピングを提供する最小の Instance。
+    const inst = try a.create(Instance);
+    const ifuncs = try a.alloc(FuncAddr, 1);
+    ifuncs[0] = func_addr;
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
     // Interpreter の永続状態（スタック・制御スタック）は arena ではなく
     // 安定したアロケータから確保する（arena を値返しすると allocator が
     // ダングリングになるため）。
-    const interp = Interpreter.init(testing.allocator, st, modules);
+    const interp = Interpreter.init(testing.allocator, st, modules, instances);
     return .{ .arena = arena, .interp = interp };
 }
 
@@ -811,8 +914,8 @@ test "loop with counter and local" {
 
 test "branch out of block" {
     // (func (result i32)
-    //   i32.const 0 ; block $b (result i32) drop ; i32.const 7 ; br 0 ; i32.const 99 ; end)
-    const code = [_]u8{ 0x41, 0x00, 0x02, 0x7F, 0x1A, 0x41, 0x07, 0x0C, 0x00, 0x41, 0x63, 0x0B, 0x0B };
+    //   block $b (result i32) i32.const 7 ; br 0 ; i32.const 99 ; end)
+    const code = [_]u8{ 0x02, 0x7F, 0x41, 0x07, 0x0C, 0x00, 0x41, 0x63, 0x0B, 0x0B };
     var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
     defer fx.deinit();
     const r = try fx.interp.invoke(0, &.{});
@@ -831,4 +934,108 @@ test "divide by zero traps" {
     var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &.{ 0x41, 0x01, 0x41, 0x00, 0x6D, 0x0B });
     defer fx.deinit();
     try testing.expectError(error.IntegerDivideByZero, fx.interp.invoke(0, &.{}));
+}
+
+// ---- call のテスト（複数関数のモジュールを構築）----
+
+const CallFixture = struct {
+    arena: std.heap.ArenaAllocator,
+    interp: Interpreter,
+    addrs: []const FuncAddr,
+
+    fn deinit(self: *CallFixture) void {
+        self.interp.deinit();
+        self.arena.deinit();
+    }
+};
+
+/// specs[i] = .{ .params, .results, .code }。各関数 i は型 i を使う
+/// （func index 空間は定義順）。code バイトは arena にコピーする。
+fn makeCallFixture(comptime specs: []const struct {
+    params: []const ValType,
+    results: []const ValType,
+    code: []const u8,
+}) !CallFixture {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const n = specs.len;
+
+    const st = try a.create(Store);
+    st.* = Store.init(a);
+    const addrs = try a.alloc(FuncAddr, n);
+    const types = try a.alloc(module.FuncType, n);
+    const funcs = try a.alloc(u32, n);
+    const bodies = try a.alloc(FunctionBody, n);
+    for (0..n) |i| {
+        const ft = module.FuncType{ .params = specs[i].params, .results = specs[i].results };
+        types[i] = ft;
+        funcs[i] = @intCast(i);
+        addrs[i] = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = @intCast(i) } } });
+        bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
+    }
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = addrs,
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const interp = Interpreter.init(testing.allocator, st, modules, instances);
+    return .{ .arena = arena, .interp = interp, .addrs = addrs };
+}
+
+test "call invokes another function" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x10, 0x01, 0x0B } }, // call 1; end
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x0B } }, // i32.const 42; end
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "call passes arguments and returns result" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x03, 0x41, 0x04, 0x10, 0x01, 0x0B } }, // i32.const 3; i32.const 4; call 1
+        .{ .params = &.{ .i32, .i32 }, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B } }, // local.get 0; local.get 1; i32.add
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "recursive call computes factorial" {
+    // func 0 (n i32) -> i32:
+    //   local.get 0; i32.eqz; if (result i32) i32.const 1
+    //   else local.get 0; local.get 0; i32.const 1; i32.sub; call 0; i32.mul end
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{
+            0x20, 0x00, 0x45, 0x04, 0x7F, 0x41, 0x01, 0x05, 0x20, 0x00,
+            0x20, 0x00, 0x41, 0x01, 0x6B, 0x10, 0x00, 0x6C, 0x0B, 0x0B,
+        } },
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{.{ .i32 = 5 }});
+    try testing.expectEqual(Value{ .i32 = 120 }, r[0]);
 }
