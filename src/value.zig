@@ -10,6 +10,28 @@ pub const ValType = enum(u8) {
     i64,
     f32,
     f64,
+
+    /// バイナリ形式の 1 バイトからデコードする。
+    /// 0x7F=i32, 0x7E=i64, 0x7D=f32, 0x7C=f64。
+    pub fn fromByte(byte: u8) error{InvalidValueType}!ValType {
+        return switch (byte) {
+            0x7F => .i32,
+            0x7E => .i64,
+            0x7D => .f32,
+            0x7C => .f64,
+            else => error.InvalidValueType,
+        };
+    }
+
+    /// バイナリ形式の 1 バイトにエンコードする。
+    pub fn toByte(self: ValType) u8 {
+        return switch (self) {
+            .i32 => 0x7F,
+            .i64 => 0x7E,
+            .f32 => 0x7D,
+            .f64 => 0x7C,
+        };
+    }
 };
 
 /// 実行時の値。タグが `ValType` と一致する tagged union。
@@ -88,4 +110,17 @@ test "f32 +0 and -0 are equal" {
     const p0 = Value{ .f32 = 0.0 };
     const n0 = Value{ .f32 = -0.0 };
     try testing.expect(p0.eql(n0));
+}
+
+test "ValType byte roundtrip" {
+    const cases = [_]u8{ 0x7F, 0x7E, 0x7D, 0x7C };
+    for (cases) |b| {
+        const t = try ValType.fromByte(b);
+        try testing.expectEqual(b, t.toByte());
+    }
+}
+
+test "ValType fromByte rejects invalid byte" {
+    try testing.expectError(error.InvalidValueType, ValType.fromByte(0x7B));
+    try testing.expectError(error.InvalidValueType, ValType.fromByte(0x00));
 }
