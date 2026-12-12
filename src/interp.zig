@@ -408,6 +408,33 @@ pub const Interpreter = struct {
                     try self.push(.{ .i32 = old });
                 },
 
+                // bulk memory
+                .memory_fill => {
+                    // スタック順: d, val, n（n が先頭）。
+                    const n = self.popI32();
+                    const val = self.popI32();
+                    const d = self.popI32();
+                    const data = (try self.currentMemory()).data;
+                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
+                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
+                    if (dst + len > data.len) return error.OutOfBoundsMemoryAccess;
+                    @memset(data[@intCast(dst)..][0..@intCast(len)], @truncate(@as(u32, @bitCast(val))));
+                },
+                .memory_copy => {
+                    // スタック順: d, s, n（n が先頭）。
+                    const n = self.popI32();
+                    const s = self.popI32();
+                    const d = self.popI32();
+                    const data = (try self.currentMemory()).data;
+                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
+                    const src: u64 = @as(u64, @as(u32, @bitCast(s)));
+                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
+                    if (dst + len > data.len) return error.OutOfBoundsMemoryAccess;
+                    if (src + len > data.len) return error.OutOfBoundsMemoryAccess;
+                    // 重複領域も正しくコピー（memmove 相当）。
+                    @memmove(data[@intCast(dst)..][0..@intCast(len)], data[@intCast(src)..][0..@intCast(len)]);
+                },
+
                 // constant
                 .i32_const => |v| try self.stack.append(self.alloc, .{ .i32 = v }),
                 .i64_const => |v| try self.stack.append(self.alloc, .{ .i64 = v }),
@@ -1478,6 +1505,30 @@ test "memory.grow beyond max returns -1" {
     const r = try fx.interp.invoke(0, &.{});
     try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
     try testing.expectEqual(@as(usize, 1 * store.PAGE_SIZE), fx.store.mem(fx.mem_addr).data.len);
+}
+
+test "memory.fill writes repeated byte" {
+    // i32.const 0; i32.const 42; i32.const 4; memory.fill（先頭 4 バイトを 42 で埋める）
+    var fx = try makeMemFixture(&.{}, &.{}, &.{
+        0x41, 0x00, 0x41, 0x2A, 0x41, 0x04, 0xFC, 0x0B, 0x00, 0x0B,
+    }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 42, 42, 42, 42 }, fx.store.mem(fx.mem_addr).data[0..4]);
+}
+
+test "memory.copy copies bytes with overlap" {
+    // data[0..4] = {1,2,3,4}; i32.const 1; i32.const 0; i32.const 3; memory.copy
+    // （重複領域で memmove 相当になることを確認）→ {1,1,2,3}
+    var fx = try makeMemFixture(&.{}, &.{}, &.{
+        0x41, 0x01, 0x41, 0x00, 0x41, 0x03, 0xFC, 0x0A, 0x00, 0x00, 0x0B,
+    }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    const data = fx.store.mem(fx.mem_addr).data;
+    const initial = [_]u8{ 1, 2, 3, 4 };
+    @memcpy(data[0..4], &initial);
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 2, 3 }, data[0..4]);
 }
 
 test "i64 store then load round trip" {

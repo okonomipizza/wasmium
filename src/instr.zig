@@ -115,6 +115,8 @@ pub const Instruction = union(enum) {
     i64_store32: MemArg,
     memory_size,
     memory_grow,
+    memory_fill,
+    memory_copy,
 
     // constant
     i32_const: i32,
@@ -568,6 +570,23 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0xC3 => .i64_extend16_s,
         0xC4 => .i64_extend32_s,
 
+        // bulk memory (0xFC プリフィックス)
+        0xFC => blk: {
+            const sub = try r.readUleb32();
+            break :blk switch (sub) {
+                0x0A => c: { // memory.copy (dst memidx, src memidx)
+                    _ = try r.readUleb32();
+                    _ = try r.readUleb32();
+                    break :c .memory_copy;
+                },
+                0x0B => f: { // memory.fill (memidx)
+                    _ = try r.readUleb32();
+                    break :f .memory_fill;
+                },
+                else => return error.UnsupportedOpcode,
+            };
+        },
+
         else => error.UnsupportedOpcode,
     };
 }
@@ -633,6 +652,27 @@ test "decode memory load with memarg" {
     try testing.expectEqual(@as(usize, 2), insns.len);
     try testing.expectEqual(@as(u32, 2), insns[0].i32_load.alignment);
     try testing.expectEqual(@as(u32, 8), insns[0].i32_load.offset);
+}
+
+test "decode bulk memory ops" {
+    // memory.copy (memidx 0,0) ; memory.fill (memidx 0) ; end
+    const code = [_]u8{ 0xFC, 0x0A, 0x00, 0x00, 0xFC, 0x0B, 0x00, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 3), insns.len);
+    try testing.expect(insns[0] == .memory_copy);
+    try testing.expect(insns[1] == .memory_fill);
+}
+
+test "decode bulk memory memidx is uleb not byte" {
+    // memory.fill の memidx は varuint32。非カノニカルな 0x80 0x00（=0）も正しく読む。
+    const code = [_]u8{ 0xFC, 0x0B, 0x80, 0x00, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 2), insns.len);
+    try testing.expect(insns[0] == .memory_fill);
 }
 
 test "decode br_table" {
