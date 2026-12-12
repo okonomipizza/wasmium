@@ -1031,6 +1031,7 @@ fn makeFixture(comptime params: []const ValType, comptime results: []const ValTy
         .start = null,
         .bodies = bodies,
         .elems = &.{},
+        .data = &.{},
     };
 
     const modules = try a.alloc(*const Module, 1);
@@ -1197,6 +1198,7 @@ fn makeCallFixture(comptime specs: []const struct {
         .start = null,
         .bodies = bodies,
         .elems = &.{},
+        .data = &.{},
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -1313,6 +1315,7 @@ fn makeMemFixture(
         .start = null,
         .bodies = bodies,
         .elems = &.{},
+        .data = &.{},
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -1516,6 +1519,7 @@ fn makeTableFixture(
         .start = null,
         .bodies = bodies,
         .elems = &.{},
+        .data = &.{},
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -1635,5 +1639,43 @@ test "end-to-end: elem segment populates table used by call_indirect" {
     defer interp.deinit();
 
     const r = try interp.invoke(inst.funcs[1], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "end-to-end: data segment initializes memory read by i32.load" {
+    const decoder = @import("decoder.zig");
+    // (module (type (func (result i32))) (func (type 0) i32.const 0 i32.load)
+    //         (memory 1) (data (i32.const 0) "\2a\00\00\00"))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, // type: () -> i32
+        0x03, 0x02, 0x01, 0x00, // function: 1 (type 0)
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x0A, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x04, 0x2A, 0x00, 0x00, 0x00, // data: i32 42 at offset 0
+        0x0A, 0x09, 0x01, 0x07, 0x00, 0x41, 0x00, 0x28, 0x02, 0x00, 0x0B, // code: i32.const 0 i32.load
+    };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var dec = decoder.Decoder.init(a, &bytes);
+    const m = try a.create(Module);
+    m.* = try dec.decode();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instance.instantiate(a, &st, 0, m, &.{});
+
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = &inst;
+
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances);
+    defer interp.deinit();
+
+    const r = try interp.invoke(inst.funcs[0], &.{});
     try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
 }

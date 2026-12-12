@@ -62,7 +62,7 @@ pub const TableInst = struct {
 /// すべての相互参照はインデックス（アドレス）で行い、生ポインタを
 /// 保持しない。これが snapshot / 分散の土台になる。
 ///
-/// データセグメントの適用は後で追加する（elem は instantiate で適用済み）。
+/// elem / data セグメントの適用は instantiate で行う。
 pub const Store = struct {
     alloc: std.mem.Allocator,
     funcs: std.ArrayList(FuncInst),

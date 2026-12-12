@@ -19,6 +19,7 @@ const Global = module.Global;
 const LocalDecl = module.LocalDecl;
 const FunctionBody = module.FunctionBody;
 const Elem = module.Elem;
+const Data = module.Data;
 
 pub const Error = error{
     InvalidMagic,
@@ -32,6 +33,7 @@ pub const Error = error{
     UnsupportedTableElemType,
     InvalidConstExpr,
     UnsupportedElemKind,
+    UnsupportedDataKind,
     NameNotUtf8,
     InvalidValueType,
 } || reader.Error || std.mem.Allocator.Error;
@@ -57,6 +59,7 @@ pub const Decoder = struct {
     start: ?u32,
     bodies: std.ArrayList(FunctionBody),
     elems: std.ArrayList(Elem),
+    data: std.ArrayList(Data),
 
     pub fn init(alloc: std.mem.Allocator, bytes: []const u8) Decoder {
         return .{
@@ -72,6 +75,7 @@ pub const Decoder = struct {
             .start = null,
             .bodies = .empty,
             .elems = .empty,
+            .data = .empty,
         };
     }
 
@@ -98,9 +102,10 @@ pub const Decoder = struct {
                 6 => try self.readGlobalSection(&sr),
                 7 => try self.readExportSection(&sr),
                 8 => try self.readStartSection(&sr),
-                // data(11) / data count(12) / tag(13): 後回しでスキップ
+                // data count(12) / tag(13): 後回しでスキップ
                 9 => try self.readElemSection(&sr),
                 10 => try self.readCodeSection(&sr),
+                11 => try self.readDataSection(&sr),
                 else => {},
             }
         }
@@ -116,6 +121,7 @@ pub const Decoder = struct {
             .start = self.start,
             .bodies = try self.bodies.toOwnedSlice(self.alloc),
             .elems = try self.elems.toOwnedSlice(self.alloc),
+            .data = try self.data.toOwnedSlice(self.alloc),
         };
     }
 
@@ -224,6 +230,24 @@ pub const Decoder = struct {
                     try self.elems.append(self.alloc, .{ .offset = offset, .funcs = funcs });
                 },
                 else => return error.UnsupportedElemKind,
+            }
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readDataSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            const flags = try sr.readUleb32();
+            // MVP は flag 0（アクティブ・memory 0・オフセット const 式 + バイト列）のみ。
+            // その他の形式（passive/memory 指定）は bulk memory と共に後回し。
+            switch (flags) {
+                0 => {
+                    const offset = try self.readConstExpr(sr);
+                    const bytes = try self.alloc.dupe(u8, try sr.readByteVec());
+                    try self.data.append(self.alloc, .{ .offset = offset, .bytes = bytes });
+                },
+                else => return error.UnsupportedDataKind,
             }
         }
         if (!sr.eof()) return error.SectionSizeMismatch;
@@ -428,4 +452,25 @@ test "decode rejects unsupported elem kind" {
         0x09, 0x04, 0x01, 0x01, 0x00, 0x00, // elem: 1, flag 1 (passive)
     };
     try testing.expectError(error.UnsupportedElemKind, decodeWith(&bytes));
+}
+
+test "decode data section (active, flag 0)" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x0B, 0x0B, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x05, 0x68, 0x65, 0x6C, 0x6C, 0x6F, // data: "hello"
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.data.len);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x00, 0x0B }, m.data[0].offset);
+    try testing.expectEqualSlices(u8, "hello", m.data[0].bytes);
+}
+
+test "decode rejects unsupported data kind" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x0B, 0x02, 0x01, 0x01, // data: 1, flag 1 (passive)
+    };
+    try testing.expectError(error.UnsupportedDataKind, decodeWith(&bytes));
 }

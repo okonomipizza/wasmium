@@ -91,10 +91,17 @@ pub const Elem = struct {
     funcs: []const u32,
 };
 
+/// データセグメント（MVP のアクティブ形式 flag 0 のみ）。
+/// メモリ 0 の `offset`（const 式）から `bytes` を書き込む。
+pub const Data = struct {
+    offset: []const u8,
+    bytes: []const u8,
+};
+
 /// デコード済みモジュールの静的表現。
 ///
 /// 各スライスはデコーダに渡したアロケータが所有する。
-/// data / data count / tag セクションは後で追加する。
+/// data count / tag セクションは後で追加する。
 pub const Module = struct {
     types: []const FuncType,
     imports: []const Import,
@@ -109,6 +116,8 @@ pub const Module = struct {
     bodies: []const FunctionBody,
     /// 要素セグメント（elem セクション）。
     elems: []const Elem,
+    /// データセグメント（data セクション）。
+    data: []const Data,
 };
 
 const testing = std.testing;

@@ -33,6 +33,12 @@ pub const Error = error{
     ElemOutOfBounds,
     /// 要素セグメントのオフセット式が i32 以外を返した。
     ElemOffsetNotI32,
+    /// データセグメントの適用先となるメモリ 0 が存在しない。
+    NoMemory,
+    /// データセグメントがメモリの範囲を超える。
+    DataOutOfBounds,
+    /// データセグメントのオフセット式が i32 以外を返した。
+    DataOffsetNotI32,
 } || std.mem.Allocator.Error || reader.Error;
 
 /// 解決済みの外部値（インポート解決結果・エクスポートの指し先）。
@@ -191,7 +197,7 @@ pub fn instantiate(
         if (tables.len == 0) return error.NoTable;
         const offset_val = try evalConstExpr(st, globals, globals.len, elem.offset);
         const offset: u32 = switch (offset_val) {
-            .i32 => |x| @bitCast(x), // 負値は巨大な u32 になり、後続の境界チェックで弾く
+            .i32 => |x| if (x < 0) return error.ElemOutOfBounds else @intCast(x),
             else => return error.ElemOffsetNotI32,
         };
         const table = st.table(tables[0]);
@@ -201,6 +207,20 @@ pub fn instantiate(
             if (fidx >= funcs.len) return error.InvalidFuncIndex;
             table.elements[base + k] = funcs[fidx];
         }
+    }
+
+    // データセグメントを適用する（MVP: メモリ 0 へのアクティブセグメント）。
+    for (m.data) |seg| {
+        if (mems.len == 0) return error.NoMemory;
+        const offset_val = try evalConstExpr(st, globals, globals.len, seg.offset);
+        const offset: u32 = switch (offset_val) {
+            .i32 => |x| if (x < 0) return error.DataOutOfBounds else @intCast(x),
+            else => return error.DataOffsetNotI32,
+        };
+        const mem = st.mem(mems[0]);
+        const base: usize = @intCast(offset);
+        if (base + seg.bytes.len > mem.data.len) return error.DataOutOfBounds;
+        @memcpy(mem.data[base .. base + seg.bytes.len], seg.bytes);
     }
 
     // エクスポートを解決する。
@@ -507,6 +527,112 @@ test "instantiate elem invalid func index traps" {
     defer st.deinit();
 
     try testing.expectError(error.InvalidFuncIndex, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+}
+
+test "instantiate applies data segment to memory" {
+    // (module (memory 1) (data (i32.const 0) "hi"))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x08, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x02, 0x68, 0x69, // data: offset 0, "hi"
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.mems.len);
+    const mem = st.mem(inst.mems[0]);
+    try testing.expectEqualSlices(u8, "hi", mem.data[0..2]);
+    try testing.expectEqual(@as(u8, 0), mem.data[2]);
+}
+
+test "instantiate data segment out of bounds" {
+    // (module (memory 1) (data (i32.const -1) "x"))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x07, 0x01, 0x00, 0x41, 0x7F, 0x0B, 0x01, 0x78, // data: offset -1, "x"
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.DataOutOfBounds, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+}
+
+test "instantiate data segment exact fit at memory end" {
+    // (module (memory 1) (data (i32.const 65535) "A")) — 末尾 1 バイトにちょうど収まる
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x09, 0x01, 0x00, 0x41, 0xFF, 0xFF, 0x03, 0x0B, 0x01, 0x41, // data: offset 65535, "A"
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    const mem = st.mem(inst.mems[0]);
+    try testing.expectEqual(@as(u8, 0x41), mem.data[65535]);
+}
+
+test "instantiate data segment positive out of bounds" {
+    // (module (memory 1) (data (i32.const 65536) "A")) — メモリ末尾を超える
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        0x0B, 0x09, 0x01, 0x00, 0x41, 0x80, 0x80, 0x04, 0x0B, 0x01, 0x41, // data: offset 65536
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.DataOutOfBounds, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+}
+
+test "instantiate data segment without memory traps" {
+    // (module (data (i32.const 0) "x")) — メモリなし
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x0B, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x01,
+        0x78,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.NoMemory, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+}
+
+test "instantiate data non-i32 offset traps" {
+    // (module (memory 1) (data (i64.const 0) "x")) — オフセットが i64
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x07, 0x01, 0x00, 0x42, 0x00, 0x0B, 0x01, 0x78, // data: offset i64.const 0
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.DataOffsetNotI32, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
 }
 
 test "instantiate import is resolved in order" {
