@@ -228,7 +228,12 @@ pub const Interpreter = struct {
                     if (self.doBranch(l)) return;
                 },
                 .return_ => {
-                    if (self.doBranch(@intCast(self.controls.items.len - 1))) return;
+                    // 現在の関数の暗黙 func ブロック（frame.control_base）への分岐。
+                    // 関数がネストしている場合、func ブロックは control_base にあり
+                    // コントロールスタックの底（0）ではない点に注意。
+                    const frame = &self.frames.items[self.frames.items.len - 1];
+                    const depth = self.controls.items.len - 1 - frame.control_base;
+                    if (self.doBranch(@intCast(depth))) return;
                 },
                 .call => |func_idx| {
                     const funcs = self.frames.items[self.frames.items.len - 1].inst.funcs;
@@ -1331,6 +1336,18 @@ test "call passes arguments and returns result" {
     defer fx.deinit();
     const r = try fx.interp.invoke(fx.addrs[0], &.{});
     try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "explicit return from nested function targets own func block" {
+    // 呼び出し先が end ではなく明示的な return（0x0F）で返るケース。
+    // return はコントロールスタックの底ではなく自関数の func ブロックへ分岐する必要がある。
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x10, 0x01, 0x0B } }, // call 1; end
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x0F, 0x0B } }, // i32.const 42; return; end
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
 }
 
 test "recursive call computes factorial" {
