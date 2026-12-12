@@ -1,0 +1,381 @@
+const std = @import("std");
+const reader = @import("reader.zig");
+const module = @import("module.zig");
+const value = @import("value.zig");
+
+const Reader = reader.Reader;
+const ValType = value.ValType;
+const Module = module.Module;
+const FuncType = module.FuncType;
+const Limits = module.Limits;
+const TableType = module.TableType;
+const MemType = module.MemType;
+const GlobalType = module.GlobalType;
+const ImportDesc = module.ImportDesc;
+const Import = module.Import;
+const ExportDesc = module.ExportDesc;
+const Export = module.Export;
+const Global = module.Global;
+const LocalDecl = module.LocalDecl;
+const FunctionBody = module.FunctionBody;
+
+pub const Error = error{
+    InvalidMagic,
+    UnsupportedVersion,
+    SectionSizeMismatch,
+    UnsupportedTypeForm,
+    InvalidImportKind,
+    InvalidExportKind,
+    InvalidMutability,
+    InvalidLimitsFlag,
+    UnsupportedTableElemType,
+    InvalidConstExpr,
+    NameNotUtf8,
+    InvalidValueType,
+} || reader.Error || std.mem.Allocator.Error;
+
+const MAGIC = "\x00asm";
+const WASM_VERSION: u32 = 1;
+
+/// wasm バイナリ → Module へのデコーダ。
+///
+/// すべての Module メモリは `alloc` から確保する。呼び出し側は
+/// arena アロケータを渡し、Module を使い終わったら arena ごと解放する想定。
+pub const Decoder = struct {
+    alloc: std.mem.Allocator,
+    reader: Reader,
+
+    types: std.ArrayList(FuncType),
+    imports: std.ArrayList(Import),
+    funcs: std.ArrayList(u32),
+    tables: std.ArrayList(TableType),
+    mems: std.ArrayList(MemType),
+    globals: std.ArrayList(Global),
+    exports: std.ArrayList(Export),
+    start: ?u32,
+    bodies: std.ArrayList(FunctionBody),
+
+    pub fn init(alloc: std.mem.Allocator, bytes: []const u8) Decoder {
+        return .{
+            .alloc = alloc,
+            .reader = Reader.init(bytes),
+            .types = .empty,
+            .imports = .empty,
+            .funcs = .empty,
+            .tables = .empty,
+            .mems = .empty,
+            .globals = .empty,
+            .exports = .empty,
+            .start = null,
+            .bodies = .empty,
+        };
+    }
+
+    pub fn decode(self: *Decoder) Error!Module {
+        const magic = try self.reader.readBytes(4);
+        if (!std.mem.eql(u8, magic, MAGIC)) return error.InvalidMagic;
+
+        const version_bytes = try self.reader.readBytes(4);
+        const version = std.mem.readInt(u32, version_bytes[0..4], .little);
+        if (version != WASM_VERSION) return error.UnsupportedVersion;
+
+        while (!self.reader.eof()) {
+            const id = try self.reader.readByte();
+            const size = try self.reader.readUleb32();
+            const contents = try self.reader.readBytes(size);
+            var sr = Reader.init(contents);
+            switch (id) {
+                0 => {}, // custom section: ignore
+                1 => try self.readTypeSection(&sr),
+                2 => try self.readImportSection(&sr),
+                3 => try self.readFunctionSection(&sr),
+                4 => try self.readTableSection(&sr),
+                5 => try self.readMemorySection(&sr),
+                6 => try self.readGlobalSection(&sr),
+                7 => try self.readExportSection(&sr),
+                8 => try self.readStartSection(&sr),
+                // element(9) / data(11) / data count(12) / tag(13): 後回しでスキップ
+                10 => try self.readCodeSection(&sr),
+                else => {},
+            }
+        }
+
+        return .{
+            .types = try self.types.toOwnedSlice(self.alloc),
+            .imports = try self.imports.toOwnedSlice(self.alloc),
+            .funcs = try self.funcs.toOwnedSlice(self.alloc),
+            .tables = try self.tables.toOwnedSlice(self.alloc),
+            .mems = try self.mems.toOwnedSlice(self.alloc),
+            .globals = try self.globals.toOwnedSlice(self.alloc),
+            .exports = try self.exports.toOwnedSlice(self.alloc),
+            .start = self.start,
+            .bodies = try self.bodies.toOwnedSlice(self.alloc),
+        };
+    }
+
+    // ---- セクション読み取り ----
+
+    fn readTypeSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            const form = try sr.readByte();
+            if (form != 0x60) return error.UnsupportedTypeForm; // 0x60 = func（GC 型は後回し）
+            const params = try self.readValTypeVec(sr);
+            const results = try self.readValTypeVec(sr);
+            try self.types.append(self.alloc, .{ .params = params, .results = results });
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readImportSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            const mod_name = try self.readName(sr);
+            const field_name = try self.readName(sr);
+            const kind = try sr.readByte();
+            const desc: ImportDesc = switch (kind) {
+                0x00 => .{ .func = try sr.readUleb32() },
+                0x01 => .{ .table = try readTableType(sr) },
+                0x02 => .{ .mem = try readMemType(sr) },
+                0x03 => .{ .global = try readGlobalType(sr) },
+                else => return error.InvalidImportKind,
+            };
+            try self.imports.append(self.alloc, .{ .module = mod_name, .name = field_name, .desc = desc });
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readFunctionSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            try self.funcs.append(self.alloc, try sr.readUleb32());
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readTableSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            try self.tables.append(self.alloc, try readTableType(sr));
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readMemorySection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            try self.mems.append(self.alloc, try readMemType(sr));
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readGlobalSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            const gtype = try readGlobalType(sr);
+            const init_expr = try self.readConstExpr(sr);
+            try self.globals.append(self.alloc, .{ .type = gtype, .init = init_expr });
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readExportSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            const name = try self.readName(sr);
+            const kind = try sr.readByte();
+            const desc: ExportDesc = switch (kind) {
+                0x00 => .{ .func = try sr.readUleb32() },
+                0x01 => .{ .table = try sr.readUleb32() },
+                0x02 => .{ .mem = try sr.readUleb32() },
+                0x03 => .{ .global = try sr.readUleb32() },
+                else => return error.InvalidExportKind,
+            };
+            try self.exports.append(self.alloc, .{ .name = name, .desc = desc });
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readStartSection(self: *Decoder, sr: *Reader) Error!void {
+        self.start = try sr.readUleb32();
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    fn readCodeSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            const body_size = try sr.readUleb32();
+            const body_bytes = try sr.readBytes(body_size);
+            var br = Reader.init(body_bytes);
+            const locals = try self.readLocals(&br);
+            // 残りは命令列（expr）の生バイト列。コピーして所有する。
+            const code = try self.alloc.dupe(u8, br.data[br.pos..]);
+            try self.bodies.append(self.alloc, .{ .locals = locals, .code = code });
+        }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    // ---- 共通の構成要素 ----
+
+    fn readValTypeVec(self: *Decoder, sr: *Reader) Error![]const ValType {
+        const count = try sr.readUleb32();
+        const slice = try self.alloc.alloc(ValType, count);
+        for (slice) |*s| {
+            s.* = try ValType.fromByte(try sr.readByte());
+        }
+        return slice;
+    }
+
+    fn readName(self: *Decoder, sr: *Reader) Error![]const u8 {
+        const bytes = try sr.readByteVec();
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.NameNotUtf8;
+        return self.alloc.dupe(u8, bytes);
+    }
+
+    fn readLocals(self: *Decoder, br: *Reader) Error![]const LocalDecl {
+        const count = try br.readUleb32();
+        const locals = try self.alloc.alloc(LocalDecl, count);
+        for (locals) |*l| {
+            l.count = try br.readUleb32();
+            l.val_type = try ValType.fromByte(try br.readByte());
+        }
+        return locals;
+    }
+
+    /// 定数式（初期化式）を読み、生バイト列（末尾 0x0B 含む）をコピーして返す。
+    /// 定数式に現れうる命令のみ対応（完全な命令デコードは Interpreter で行う）。
+    fn readConstExpr(self: *Decoder, sr: *Reader) Error![]const u8 {
+        const start = sr.pos;
+        while (true) {
+            const op = try sr.readByte();
+            switch (op) {
+                0x0B => break, // end
+                0x41 => _ = try sr.readSleb32(), // i32.const
+                0x42 => _ = try sr.readSleb64(), // i64.const
+                0x43 => _ = try sr.readBytes(4), // f32.const
+                0x44 => _ = try sr.readBytes(8), // f64.const
+                0x23 => _ = try sr.readUleb32(), // global.get
+                0xD0 => _ = try sr.readByte(), // ref.null (heaptype)
+                0xD2 => _ = try sr.readUleb32(), // ref.func
+                else => return error.InvalidConstExpr,
+            }
+        }
+        return self.alloc.dupe(u8, sr.data[start..sr.pos]);
+    }
+};
+
+// アロケータを使わない自由関数群。
+
+fn readLimits(sr: *Reader) Error!Limits {
+    const flag = try sr.readByte();
+    return switch (flag) {
+        0x00 => .{ .min = try sr.readUleb64(), .max = null },
+        0x01 => .{ .min = try sr.readUleb64(), .max = try sr.readUleb64() },
+        // 0x04/0x05 は memory64（後回し）
+        else => error.InvalidLimitsFlag,
+    };
+}
+
+fn readTableType(sr: *Reader) Error!TableType {
+    const reftype = try sr.readByte();
+    // MVP では funcref(0x70) / externref(0x6F) のみ。
+    switch (reftype) {
+        0x70, 0x6F => {},
+        else => return error.UnsupportedTableElemType,
+    }
+    return .{ .limits = try readLimits(sr) };
+}
+
+fn readMemType(sr: *Reader) Error!MemType {
+    return .{ .limits = try readLimits(sr) };
+}
+
+fn readGlobalType(sr: *Reader) Error!GlobalType {
+    const vt = try ValType.fromByte(try sr.readByte());
+    const mut = try sr.readByte();
+    const mutable = switch (mut) {
+        0x00 => false,
+        0x01 => true,
+        else => return error.InvalidMutability,
+    };
+    return .{ .val_type = vt, .mutable = mutable };
+}
+
+const testing = std.testing;
+
+const Decoded = struct {
+    arena: std.heap.ArenaAllocator,
+    module: Module,
+
+    fn deinit(self: *Decoded) void {
+        self.arena.deinit();
+    }
+};
+
+fn decodeWith(bytes: []const u8) !Decoded {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    var dec = Decoder.init(arena.allocator(), bytes);
+    const m = try dec.decode();
+    return .{ .arena = arena, .module = m };
+}
+
+test "decode minimal module with empty function" {
+    // (module (func))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, // magic
+        0x01, 0x00, 0x00, 0x00, // version 1
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: 1 func () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1 func (type 0)
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B, // code: 1 body, size 2, 0 locals, end
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.types.len);
+    try testing.expectEqual(@as(usize, 0), m.types[0].params.len);
+    try testing.expectEqual(@as(usize, 0), m.types[0].results.len);
+    try testing.expectEqual(@as(usize, 1), m.funcs.len);
+    try testing.expectEqual(@as(u32, 0), m.funcs[0]);
+    try testing.expectEqual(@as(usize, 1), m.bodies.len);
+    try testing.expectEqual(@as(usize, 0), m.bodies[0].locals.len);
+    try testing.expectEqualSlices(u8, &.{0x0B}, m.bodies[0].code);
+}
+
+test "decode module with memory, global, and export" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1 mem, min 1
+        0x06, 0x06, 0x01, 0x7F, 0x00, 0x41, 0x00, 0x0B, // global: i32 const 0, immutable
+        0x07, 0x05, 0x01, 0x01, 0x67, 0x03, 0x00, // export "g" global 0
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B, // code
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+
+    try testing.expectEqual(@as(usize, 1), m.mems.len);
+    try testing.expectEqual(@as(u64, 1), m.mems[0].limits.min);
+    try testing.expectEqual(@as(?u64, null), m.mems[0].limits.max);
+
+    try testing.expectEqual(@as(usize, 1), m.globals.len);
+    try testing.expectEqual(ValType.i32, m.globals[0].type.val_type);
+    try testing.expectEqual(false, m.globals[0].type.mutable);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x00, 0x0B }, m.globals[0].init);
+
+    try testing.expectEqual(@as(usize, 1), m.exports.len);
+    try testing.expectEqualStrings("g", m.exports[0].name);
+    try testing.expectEqual(ExportDesc{ .global = 0 }, m.exports[0].desc);
+}
+
+test "decode rejects invalid magic" {
+    const bytes = [_]u8{ 0x00, 0x61, 0x73, 0x6E, 0x01, 0x00, 0x00, 0x00 };
+    try testing.expectError(error.InvalidMagic, decodeWith(&bytes));
+}
+
+test "decode rejects unsupported version" {
+    const bytes = [_]u8{ 0x00, 0x61, 0x73, 0x6D, 0x02, 0x00, 0x00, 0x00 };
+    try testing.expectError(error.UnsupportedVersion, decodeWith(&bytes));
+}
