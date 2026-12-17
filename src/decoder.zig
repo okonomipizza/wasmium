@@ -217,8 +217,8 @@ pub const Decoder = struct {
         const count = try sr.readUleb32();
         for (0..count) |_| {
             const flags = try sr.readUleb32();
-            // MVP は flag 0（アクティブ・table 0・オフセット const 式 + funcidx 列）のみ。
-            // その他の形式（passive/declarative/式形式）は参照型・bulk memory と共に後回し。
+            // flag 0（アクティブ・table 0・funcidx 列）と flag 4（アクティブ・式形式）のみ。
+            // その他の形式（passive/declarative/その他 funcidx 形式）は bulk memory と共に後回し。
             switch (flags) {
                 0 => {
                     const offset = try self.readConstExpr(sr);
@@ -227,7 +227,48 @@ pub const Decoder = struct {
                     for (funcs) |*f| {
                         f.* = try sr.readUleb32();
                     }
-                    try self.elems.append(self.alloc, .{ .offset = offset, .funcs = funcs });
+                    try self.elems.append(self.alloc, .{
+                        .table_idx = 0,
+                        .offset = offset,
+                        .init = .{ .funcs = funcs },
+                    });
+                },
+                4 => {
+                    // アクティブ・table 0・funcref・式形式（offset 式 + 式ベクトル。tableidx/reftype 即値は無い）。
+                    const offset = try self.readConstExpr(sr);
+                    const n = try sr.readUleb32();
+                    const exprs = try self.alloc.alloc([]const u8, n);
+                    for (exprs) |*e| {
+                        e.* = try self.readConstExpr(sr);
+                    }
+                    try self.elems.append(self.alloc, .{
+                        .table_idx = 0,
+                        .offset = offset,
+                        .init = .{ .exprs = exprs },
+                    });
+                },
+                6 => {
+                    // アクティブ・table 指定・reftype・式形式（tableidx + offset 式 + reftype + 式ベクトル）。
+                    const table_idx = try sr.readUleb32();
+                    const offset = try self.readConstExpr(sr);
+                    const reftype = try sr.readByte();
+                    // reftype は受理可能な値かだけ検証し、Elem には保持しない。
+                    // 実際の型整合（reftype とテーブル要素型の一致）は instantiate 時の
+                    // テーブル要素型と式結果の照合で担保される（validator 不在の制約）。
+                    switch (reftype) {
+                        0x70, 0x6F => {},
+                        else => return error.UnsupportedTableElemType,
+                    }
+                    const n = try sr.readUleb32();
+                    const exprs = try self.alloc.alloc([]const u8, n);
+                    for (exprs) |*e| {
+                        e.* = try self.readConstExpr(sr);
+                    }
+                    try self.elems.append(self.alloc, .{
+                        .table_idx = table_idx,
+                        .offset = offset,
+                        .init = .{ .exprs = exprs },
+                    });
                 },
                 else => return error.UnsupportedElemKind,
             }
@@ -330,12 +371,12 @@ fn readLimits(sr: *Reader) Error!Limits {
 
 fn readTableType(sr: *Reader) Error!TableType {
     const reftype = try sr.readByte();
-    // MVP では funcref(0x70) / externref(0x6F) のみ。
-    switch (reftype) {
-        0x70, 0x6F => {},
+    const elem_type: ValType = switch (reftype) {
+        0x70 => .funcref,
+        0x6F => .externref,
         else => return error.UnsupportedTableElemType,
-    }
-    return .{ .limits = try readLimits(sr) };
+    };
+    return .{ .elem_type = elem_type, .limits = try readLimits(sr) };
 }
 
 fn readMemType(sr: *Reader) Error!MemType {
@@ -441,9 +482,53 @@ test "decode elem section (active, flag 0)" {
     defer d.deinit();
     const m = d.module;
     try testing.expectEqual(@as(usize, 1), m.elems.len);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].table_idx);
     try testing.expectEqualSlices(u8, &.{ 0x41, 0x00, 0x0B }, m.elems[0].offset);
-    try testing.expectEqual(@as(usize, 1), m.elems[0].funcs.len);
-    try testing.expectEqual(@as(u32, 0), m.elems[0].funcs[0]);
+    try testing.expect(m.elems[0].init == .funcs);
+    try testing.expectEqual(@as(usize, 1), m.elems[0].init.funcs.len);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].init.funcs[0]);
+}
+
+test "decode elem section (active, flag 4, expr form)" {
+    // (module (func) (table 1 funcref) (elem (i32.const 0) funcref (ref.func 0)))
+    // flag 4 は tableidx/reftype 即値を含まない（table 0・funcref が暗黙）。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1 funcref min 1
+        0x09, 0x09, 0x01, 0x04, 0x41, 0x00, 0x0B, 0x01, 0xD2, 0x00, 0x0B, // elem: flag 4, offset, [ref.func 0]
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.elems.len);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].table_idx);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x00, 0x0B }, m.elems[0].offset);
+    try testing.expect(m.elems[0].init == .exprs);
+    try testing.expectEqual(@as(usize, 1), m.elems[0].init.exprs.len);
+    try testing.expectEqualSlices(u8, &.{ 0xD2, 0x00, 0x0B }, m.elems[0].init.exprs[0]);
+}
+
+test "decode elem section (active, flag 6, expr form with table and reftype)" {
+    // (module (func) (table 1 funcref) (elem (table 0) (i32.const 0) funcref (ref.func 0)))
+    // flag 6 は tableidx と reftype 即値を明示する。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1 funcref min 1
+        0x09, 0x0B, 0x01, 0x06, 0x00, 0x41, 0x00, 0x0B, 0x70, 0x01, 0xD2, 0x00, 0x0B, // elem: flag 6, table 0, offset, funcref, [ref.func 0]
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.elems.len);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].table_idx);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x00, 0x0B }, m.elems[0].offset);
+    try testing.expect(m.elems[0].init == .exprs);
+    try testing.expectEqual(@as(usize, 1), m.elems[0].init.exprs.len);
+    try testing.expectEqualSlices(u8, &.{ 0xD2, 0x00, 0x0B }, m.elems[0].init.exprs[0]);
 }
 
 test "decode rejects unsupported elem kind" {

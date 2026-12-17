@@ -257,12 +257,16 @@ pub const Interpreter = struct {
 
                     if (ci.table_idx >= frame.inst.tables.len) return error.InvalidTableIndex;
                     const table = self.store.table(frame.inst.tables[ci.table_idx]);
+                    const elements = switch (table.elements) {
+                        .funcs => |es| es,
+                        .externs => return error.IndirectCallTypeMismatch,
+                    };
 
                     // 要素インデックスを pop（引数の上に積まれている）。
                     const i = self.popI32();
                     const idx: u32 = @bitCast(i);
-                    if (idx >= table.elements.len) return error.UndefinedElement;
-                    const callee = table.elements[idx] orelse return error.UndefinedElement;
+                    if (idx >= elements.len) return error.UndefinedElement;
+                    const callee = elements[idx] orelse return error.UndefinedElement;
 
                     if (!self.store.func(callee).type.eql(expected)) return error.IndirectCallTypeMismatch;
 
@@ -278,6 +282,70 @@ pub const Interpreter = struct {
                     const v2 = self.stack.pop().?;
                     const v1 = self.stack.pop().?;
                     try self.stack.append(self.alloc, if (c != 0) v1 else v2);
+                },
+                .select_t => {
+                    // 型付き select: 実行は無型 select と同一（型即値は検証用途のみ）。
+                    const c = self.stack.pop().?.i32;
+                    const v2 = self.stack.pop().?;
+                    const v1 = self.stack.pop().?;
+                    try self.stack.append(self.alloc, if (c != 0) v1 else v2);
+                },
+
+                // reference
+                .ref_null => |vt| {
+                    const v: Value = switch (vt) {
+                        .funcref => .{ .funcref = null },
+                        .externref => .{ .externref = null },
+                        else => unreachable,
+                    };
+                    try self.stack.append(self.alloc, v);
+                },
+                .ref_is_null => {
+                    const v = self.stack.pop().?;
+                    const is_null = switch (v) {
+                        .funcref => |fa| fa == null,
+                        .externref => |p| p == null,
+                        else => unreachable,
+                    };
+                    try self.push(.{ .i32 = if (is_null) 1 else 0 });
+                },
+                .ref_func => |fi| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (fi >= inst.funcs.len) return error.InvalidFuncIndex;
+                    try self.push(.{ .funcref = inst.funcs[fi] });
+                },
+
+                // table
+                .table_get => |ti| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (ti >= inst.tables.len) return error.InvalidTableIndex;
+                    const table = self.store.table(inst.tables[ti]);
+                    const i = self.popI32();
+                    const idx: u32 = @bitCast(i);
+                    if (idx >= table.len()) return error.UndefinedElement;
+                    switch (table.elements) {
+                        .funcs => |es| try self.push(.{ .funcref = es[idx] }),
+                        .externs => |es| try self.push(.{ .externref = es[idx] }),
+                    }
+                },
+                .table_set => |ti| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (ti >= inst.tables.len) return error.InvalidTableIndex;
+                    const table = self.store.table(inst.tables[ti]);
+                    const v = self.stack.pop().?;
+                    const i = self.popI32();
+                    const idx: u32 = @bitCast(i);
+                    if (idx >= table.len()) return error.UndefinedElement;
+                    switch (table.elements) {
+                        .funcs => |es| es[idx] = switch (v) {
+                            .funcref => |fa| fa,
+                            else => null,
+                        },
+                        .externs => |es| es[idx] = switch (v) {
+                            .externref => |p| p,
+                            else => null,
+                        },
+                    }
                 },
 
                 // variable
@@ -444,6 +512,55 @@ pub const Interpreter = struct {
                     if (src + len > data.len) return error.OutOfBoundsMemoryAccess;
                     // 重複領域も正しくコピー（memmove 相当）。
                     @memmove(data[@intCast(dst)..][0..@intCast(len)], data[@intCast(src)..][0..@intCast(len)]);
+                },
+
+                // table bulk（0xFC 0x0F..0x11）
+                .table_size => |ti| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (ti >= inst.tables.len) return error.InvalidTableIndex;
+                    const table = self.store.table(inst.tables[ti]);
+                    try self.push(.{ .i32 = @intCast(table.len()) });
+                },
+                .table_grow => |ti| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (ti >= inst.tables.len) return error.InvalidTableIndex;
+                    const delta_i = self.popI32();
+                    const init_val = self.stack.pop().?;
+                    if (delta_i < 0) {
+                        try self.push(.{ .i32 = -1 });
+                    } else {
+                        const old = try self.store.growTable(inst.tables[ti], @intCast(delta_i), init_val);
+                        try self.push(.{ .i32 = if (old) |o| @intCast(o) else -1 });
+                    }
+                },
+                .table_fill => |ti| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (ti >= inst.tables.len) return error.InvalidTableIndex;
+                    const table = self.store.table(inst.tables[ti]);
+                    const n = self.popI32();
+                    const v = self.stack.pop().?;
+                    const i = self.popI32();
+                    const start: u64 = @as(u64, @as(u32, @bitCast(i)));
+                    const count: u64 = @as(u64, @as(u32, @bitCast(n)));
+                    if (start + count > table.len()) return error.UndefinedElement;
+                    const s: usize = @intCast(start);
+                    const c: usize = @intCast(count);
+                    switch (table.elements) {
+                        .funcs => |es| {
+                            const val: ?store.FuncAddr = switch (v) {
+                                .funcref => |fa| fa,
+                                else => null,
+                            };
+                            @memset(es[s..][0..c], val);
+                        },
+                        .externs => |es| {
+                            const val: ?*anyopaque = switch (v) {
+                                .externref => |p| p,
+                                else => null,
+                            };
+                            @memset(es[s..][0..c], val);
+                        },
+                    }
                 },
 
                 // constant
@@ -1022,6 +1139,8 @@ fn zeroValue(t: ValType) Value {
         .i64 => .{ .i64 = 0 },
         .f32 => .{ .f32 = 0 },
         .f64 => .{ .f64 = 0 },
+        .funcref => .{ .funcref = null },
+        .externref => .{ .externref = null },
     };
 }
 
@@ -1977,14 +2096,200 @@ test "memory.grow negative delta returns -1" {
     try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
 }
 
+test "ref.null funcref and ref.is_null" {
+    const code = [_]u8{ 0xD0, 0x70, 0xD1, 0x0B }; // ref.null funcref; ref.is_null
+    var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "ref.null externref and ref.is_null" {
+    const code = [_]u8{ 0xD0, 0x6F, 0xD1, 0x0B }; // ref.null externref; ref.is_null
+    var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "ref.func pushes function reference" {
+    const code = [_]u8{ 0xD2, 0x00, 0x0B }; // ref.func 0
+    var fx = try makeFixture(&.{}, &.{.funcref}, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .funcref = 0 }, r[0]);
+}
+
+test "reference local defaults to null" {
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = .funcref }};
+    const code = [_]u8{ 0x20, 0x00, 0xD1, 0x0B }; // local.get 0; ref.is_null
+    var fx = try makeFixture(&.{}, &.{.i32}, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "typed select on reference values" {
+    // local.get 0; local.get 1; i32.const 1; select_t funcref
+    const code = [_]u8{ 0x20, 0x00, 0x20, 0x01, 0x41, 0x01, 0x1C, 0x01, 0x70, 0x0B };
+    var fx = try makeFixture(&.{ .funcref, .funcref }, &.{.funcref}, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{ .{ .funcref = null }, .{ .funcref = 7 } });
+    try testing.expectEqual(Value{ .funcref = null }, r[0]);
+}
+
+test "table.get reads funcref from table" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{.funcref}, .code = &.{ 0x41, 0x00, 0x25, 0x00, 0x0B } }, // i32.const 0; table.get 0
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .funcref = fx.addrs[0] }, r[0]);
+}
+
+test "table.set writes funcref to table" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{}, .code = &.{ 0x41, 0x00, 0xD2, 0x01, 0x26, 0x00, 0x0B } }, // i32.const 0; ref.func 1; table.set 0
+        .{ .params = &.{}, .results = &.{}, .code = &.{0x0B} },
+    }, 1);
+    defer fx.deinit();
+    _ = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(fx.addrs[1], fx.interp.store.table(fx.table_addr).elements.funcs[0].?);
+}
+
+test "table.size returns element count" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xFC, 0x10, 0x00, 0x0B } }, // table.size 0
+    }, 3);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 3 }, r[0]);
+}
+
+test "table.grow grows and returns old size" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD0, 0x70, 0x41, 0x02, 0xFC, 0x0F, 0x00, 0x0B } }, // ref.null funcref; i32.const 2; table.grow 0
+    }, 1);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    try testing.expectEqual(@as(usize, 3), fx.interp.store.table(fx.table_addr).len());
+    for (fx.interp.store.table(fx.table_addr).elements.funcs[1..]) |e| try testing.expect(e == null);
+}
+
+test "table.grow negative delta returns -1" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD0, 0x70, 0x41, 0x7F, 0xFC, 0x0F, 0x00, 0x0B } }, // ref.null funcref; i32.const -1; table.grow 0
+    }, 1);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
+}
+
+test "table.fill writes reference over range" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{}, .code = &.{ 0x41, 0x00, 0xD2, 0x01, 0x41, 0x02, 0xFC, 0x11, 0x00, 0x0B } }, // i32.const 0; ref.func 1; i32.const 2; table.fill 0
+        .{ .params = &.{}, .results = &.{}, .code = &.{0x0B} },
+    }, 3);
+    defer fx.deinit();
+    _ = try fx.interp.invoke(fx.addrs[0], &.{});
+    const es = fx.interp.store.table(fx.table_addr).elements.funcs;
+    try testing.expectEqual(fx.addrs[1], es[0].?);
+    try testing.expectEqual(fx.addrs[1], es[1].?);
+    try testing.expect(es[2] == null);
+}
+
+var extern_payload: u32 = 42;
+
+fn hostReturnsExternref(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    _ = args;
+    results[0] = .{ .externref = @ptrCast(&extern_payload) };
+}
+
+fn hostReturnsNullExternref(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    _ = args;
+    results[0] = .{ .externref = null };
+}
+
+test "externref from host function via ref.is_null" {
+    const host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{}, .results = &.{.externref} }, .func = hostReturnsExternref },
+        .{ .type = .{ .params = &.{}, .results = &.{.externref} }, .func = hostReturnsNullExternref },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    const caller_addr = try st.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const h0 = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+    const h1 = try st.allocateFunc(.{ .type = host_funcs[1].type, .code = .{ .host = 1 } });
+
+    // (func (result i32) call 1; ref.is_null; call 2; ref.is_null; i32.add)
+    const types = try a.alloc(FuncType, 1);
+    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = &.{}, .code = &.{ 0x10, 0x01, 0xD1, 0x10, 0x02, 0xD1, 0x6A, 0x0B } };
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const ifuncs = try a.alloc(FuncAddr, 3);
+    ifuncs[0] = caller_addr;
+    ifuncs[1] = h0;
+    ifuncs[2] = h1;
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &host_funcs);
+    defer interp.deinit();
+
+    // host 0 は非 null → ref.is_null=0、host 1 は null → ref.is_null=1 → 0+1=1。
+    const r = try interp.invoke(caller_addr, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
 const TableFixture = struct {
     arena: std.heap.ArenaAllocator,
+    store: *Store,
     interp: Interpreter,
     addrs: []const FuncAddr,
     table_addr: store.TableAddr,
 
     fn deinit(self: *TableFixture) void {
         self.interp.deinit();
+        self.store.deinit();
+        testing.allocator.destroy(self.store);
         self.arena.deinit();
     }
 };
@@ -2005,8 +2310,9 @@ fn makeTableFixture(
     const a = arena.allocator();
     const n = specs.len;
 
-    const st = try a.create(Store);
-    st.* = Store.init(a);
+    const st = try testing.allocator.create(Store);
+    errdefer testing.allocator.destroy(st);
+    st.* = Store.init(testing.allocator);
     const addrs = try a.alloc(FuncAddr, n);
     const types = try a.alloc(module.FuncType, n);
     const funcs = try a.alloc(u32, n);
@@ -2019,7 +2325,7 @@ fn makeTableFixture(
         bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
     }
 
-    const table_addr = try st.allocateTable(.{ .limits = .{ .min = table_size, .max = null } });
+    const table_addr = try st.allocateTable(.{ .elem_type = .funcref, .limits = .{ .min = table_size, .max = null } });
 
     const m = try a.create(Module);
     m.* = .{
@@ -2053,7 +2359,7 @@ fn makeTableFixture(
     instances[0] = inst;
 
     const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
-    return .{ .arena = arena, .interp = interp, .addrs = addrs, .table_addr = table_addr };
+    return .{ .arena = arena, .store = st, .interp = interp, .addrs = addrs, .table_addr = table_addr };
 }
 
 test "call_indirect invokes function through table" {
@@ -2062,7 +2368,7 @@ test "call_indirect invokes function through table" {
         .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0B } }, // i32.const 42; i32.const 0; call_indirect 0 0
     }, 1);
     defer fx.deinit();
-    fx.interp.store.table(fx.table_addr).elements[0] = fx.addrs[0];
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
     const r = try fx.interp.invoke(fx.addrs[1], &.{});
     try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
 }
@@ -2074,7 +2380,7 @@ test "call_indirect type mismatch traps" {
         .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } }, // type 2: (i32) -> i32 (mismatch)
     }, 1);
     defer fx.deinit();
-    fx.interp.store.table(fx.table_addr).elements[0] = fx.addrs[2];
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[2];
     try testing.expectError(error.IndirectCallTypeMismatch, fx.interp.invoke(fx.addrs[1], &.{}));
 }
 

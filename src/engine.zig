@@ -87,7 +87,7 @@ pub const Engine = struct {
 
     /// 現在の実行時状態（Store + loaded + WasiCtx）を snapshot バイト列へ
     /// 直列化する。返り値は呼び出し側が `alloc.free` で解放する。
-    pub fn snapshot(self: *const Engine, alloc: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    pub fn snapshot(self: *const Engine, alloc: std.mem.Allocator) snap.SerializeError![]u8 {
         return snap.serializeEngine(alloc, &self.store, self.loaded.items, self.wasi_ctx);
     }
 

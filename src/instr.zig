@@ -83,6 +83,17 @@ pub const Instruction = union(enum) {
     // parametric
     drop,
     select,
+    /// 型付き select（0x1C）。参照型を含む単一値型。
+    select_t: ValType,
+
+    // reference
+    ref_null: ValType,
+    ref_is_null,
+    ref_func: u32,
+
+    // table
+    table_get: u32,
+    table_set: u32,
 
     // variable
     local_get: u32,
@@ -119,6 +130,9 @@ pub const Instruction = union(enum) {
     memory_grow,
     memory_fill,
     memory_copy,
+    table_grow: u32,
+    table_size: u32,
+    table_fill: u32,
 
     // constant
     i32_const: i32,
@@ -346,7 +360,7 @@ fn readBlockType(r: *Reader) Error!BlockType {
         _ = try r.readByte();
         return .empty;
     }
-    if (b == 0x7F or b == 0x7E or b == 0x7D or b == 0x7C) {
+    if (b == 0x7F or b == 0x7E or b == 0x7D or b == 0x7C or b == 0x70 or b == 0x6F) {
         return .{ .value = try ValType.fromByte(try r.readByte()) };
     }
     // それ以外は s33 の type index（多値ブロック）。先頭バイトも含めて LEB として読む。
@@ -393,6 +407,12 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         // parametric
         0x1A => .drop,
         0x1B => .select,
+        0x1C => blk: {
+            const n = try r.readUleb32();
+            if (n != 1) return error.UnsupportedOpcode; // 2.0 では長さ 1 のみ
+            const t = try r.readByte();
+            break :blk .{ .select_t = try ValType.fromByte(t) };
+        },
 
         // variable
         0x20 => .{ .local_get = try r.readUleb32() },
@@ -400,6 +420,23 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0x22 => .{ .local_tee = try r.readUleb32() },
         0x23 => .{ .global_get = try r.readUleb32() },
         0x24 => .{ .global_set = try r.readUleb32() },
+
+        // table
+        0x25 => .{ .table_get = try r.readUleb32() },
+        0x26 => .{ .table_set = try r.readUleb32() },
+
+        // reference
+        0xD0 => blk: {
+            const ht = try r.readByte();
+            const vt = switch (ht) {
+                0x70 => ValType.funcref,
+                0x6F => ValType.externref,
+                else => return error.UnsupportedOpcode,
+            };
+            break :blk .{ .ref_null = vt };
+        },
+        0xD1 => .ref_is_null,
+        0xD2 => .{ .ref_func = try r.readUleb32() },
 
         // memory load
         0x28 => .{ .i32_load = try readMemArg(r) },
@@ -607,6 +644,9 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
                     _ = try r.readUleb32();
                     break :f .memory_fill;
                 },
+                0x0F => .{ .table_grow = try r.readUleb32() },
+                0x10 => .{ .table_size = try r.readUleb32() },
+                0x11 => .{ .table_fill = try r.readUleb32() },
                 else => return error.UnsupportedOpcode,
             };
         },
@@ -672,6 +712,22 @@ test "decode block with multi-byte type index" {
     var d = try decodeWith(&code);
     defer d.deinit();
     try testing.expectEqual(BlockType{ .type_idx = 300 }, d.instructions[0].block.block_type);
+}
+
+test "decode block with reference value type" {
+    // block (result funcref) ; end ; end — 0x70 は参照型ブロック型。
+    const code = [_]u8{ 0x02, 0x70, 0x0B, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(BlockType{ .value = .funcref }, d.instructions[0].block.block_type);
+}
+
+test "decode block with externref value type" {
+    // block (result externref) ; end ; end — 0x6F は参照型ブロック型。
+    const code = [_]u8{ 0x02, 0x6F, 0x0B, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(BlockType{ .value = .externref }, d.instructions[0].block.block_type);
 }
 
 test "decode rejects negative block type index" {
@@ -767,6 +823,55 @@ test "decode br_table" {
 test "decode rejects unknown opcode" {
     const code = [_]u8{ 0x06, 0x0B }; // 0x06 = try (例外処理, 未対応)
     try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
+}
+
+test "decode table.get and table.set" {
+    const code = [_]u8{ 0x25, 0x00, 0x26, 0x00, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 3), insns.len);
+    try testing.expectEqual(Instruction{ .table_get = 0 }, insns[0]);
+    try testing.expectEqual(Instruction{ .table_set = 0 }, insns[1]);
+}
+
+test "decode reference ops" {
+    // ref.null funcref ; ref.is_null ; ref.func 0 ; end
+    const code = [_]u8{ 0xD0, 0x70, 0xD1, 0xD2, 0x00, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 4), insns.len);
+    try testing.expectEqual(Instruction{ .ref_null = .funcref }, insns[0]);
+    try testing.expectEqual(Instruction.ref_is_null, insns[1]);
+    try testing.expectEqual(Instruction{ .ref_func = 0 }, insns[2]);
+}
+
+test "decode ref.null externref" {
+    const code = [_]u8{ 0xD0, 0x6F, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(Instruction{ .ref_null = .externref }, d.instructions[0]);
+}
+
+test "decode typed select" {
+    // select (result i32) ; end — 0x1C 0x01 0x7F
+    const code = [_]u8{ 0x1C, 0x01, 0x7F, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(Instruction{ .select_t = .i32 }, d.instructions[0]);
+}
+
+test "decode table bulk ops" {
+    // table.grow 0 ; table.size 0 ; table.fill 0 ; end
+    const code = [_]u8{ 0xFC, 0x0F, 0x00, 0xFC, 0x10, 0x00, 0xFC, 0x11, 0x00, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 4), insns.len);
+    try testing.expectEqual(Instruction{ .table_grow = 0 }, insns[0]);
+    try testing.expectEqual(Instruction{ .table_size = 0 }, insns[1]);
+    try testing.expectEqual(Instruction{ .table_fill = 0 }, insns[2]);
 }
 
 test "decode rejects unterminated block" {

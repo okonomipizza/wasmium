@@ -17,8 +17,6 @@ pub const Error = error{
     ImportCountMismatch,
     /// 解決済みインポートの種類が ImportDesc の種類と一致しない。
     ImportKindMismatch,
-    /// リファレンス型（ref.null / ref.func）の初期化子はまだ未対応。
-    RefTypesUnsupported,
     /// リミット不正（min > max）。
     InvalidLimits,
     InvalidTypeIndex,
@@ -27,12 +25,14 @@ pub const Error = error{
     InvalidTableIndex,
     /// グローバル初期化式が不正（const 式以外の命令）。
     InvalidConstExpr,
-    /// 要素セグメントの適用先となるテーブル 0 が存在しない。
+    /// 要素セグメントの適用先テーブルが存在しない。
     NoTable,
     /// 要素セグメントがテーブルの範囲を超える。
     ElemOutOfBounds,
     /// 要素セグメントのオフセット式が i32 以外を返した。
     ElemOffsetNotI32,
+    /// 要素セグメントの要素型が適用先テーブルの要素型と一致しない。
+    ElemTypeMismatch,
     /// データセグメントの適用先となるメモリ 0 が存在しない。
     NoMemory,
     /// データセグメントがメモリの範囲を超える。
@@ -182,7 +182,7 @@ pub fn instantiate(
     // 定義グローバルを割り当てる（初期化式を評価）。
     for (m.globals, 0..) |g, i| {
         const count = imported_globals + i; // 既に初期化済みのグローバル数
-        const v = try evalConstExpr(st, globals, count, g.init);
+        const v = try evalConstExpr(st, funcs, globals, count, g.init);
         globals[count] = try st.allocateGlobal(.{ .value = v, .mutable = g.type.mutable });
     }
 
@@ -191,28 +191,61 @@ pub fn instantiate(
         tables[imported_tables + i] = try st.allocateTable(tt);
     }
 
-    // 要素セグメントを適用する（MVP: テーブル 0 へのアクティブセグメント）。
+    // 要素セグメントを適用する（アクティブセグメント）。
     // この時点で全グローバルが初期化済みなので、オフセット式は任意のグローバルを参照できる。
     for (m.elems) |elem| {
         if (tables.len == 0) return error.NoTable;
-        const offset_val = try evalConstExpr(st, globals, globals.len, elem.offset);
+        if (elem.table_idx >= tables.len) return error.InvalidTableIndex;
+        const offset_val = try evalConstExpr(st, funcs, globals, globals.len, elem.offset);
         const offset: u32 = switch (offset_val) {
             .i32 => |x| if (x < 0) return error.ElemOutOfBounds else @intCast(x),
             else => return error.ElemOffsetNotI32,
         };
-        const table = st.table(tables[0]);
+        const table = st.table(tables[elem.table_idx]);
         const base: usize = @intCast(offset);
-        if (base + elem.funcs.len > table.elements.len) return error.ElemOutOfBounds;
-        for (elem.funcs, 0..) |fidx, k| {
-            if (fidx >= funcs.len) return error.InvalidFuncIndex;
-            table.elements[base + k] = funcs[fidx];
+        switch (elem.init) {
+            .funcs => |fidxs| {
+                if (base + fidxs.len > table.len()) return error.ElemOutOfBounds;
+                switch (table.elements) {
+                    .funcs => |es| {
+                        for (fidxs, 0..) |fidx, k| {
+                            if (fidx >= funcs.len) return error.InvalidFuncIndex;
+                            es[base + k] = funcs[fidx];
+                        }
+                    },
+                    .externs => return error.ElemTypeMismatch,
+                }
+            },
+            .exprs => |exprs| {
+                if (base + exprs.len > table.len()) return error.ElemOutOfBounds;
+                switch (table.elements) {
+                    .funcs => |es| {
+                        for (exprs, 0..) |expr, k| {
+                            const v = try evalConstExpr(st, funcs, globals, globals.len, expr);
+                            es[base + k] = switch (v) {
+                                .funcref => |a| a,
+                                else => return error.ElemTypeMismatch,
+                            };
+                        }
+                    },
+                    .externs => |es| {
+                        for (exprs, 0..) |expr, k| {
+                            const v = try evalConstExpr(st, funcs, globals, globals.len, expr);
+                            es[base + k] = switch (v) {
+                                .externref => |p| p,
+                                else => return error.ElemTypeMismatch,
+                            };
+                        }
+                    },
+                }
+            },
         }
     }
 
     // データセグメントを適用する（MVP: メモリ 0 へのアクティブセグメント）。
     for (m.data) |seg| {
         if (mems.len == 0) return error.NoMemory;
-        const offset_val = try evalConstExpr(st, globals, globals.len, seg.offset);
+        const offset_val = try evalConstExpr(st, funcs, globals, globals.len, seg.offset);
         const offset: u32 = switch (offset_val) {
             .i32 => |x| if (x < 0) return error.DataOutOfBounds else @intCast(x),
             else => return error.DataOffsetNotI32,
@@ -275,11 +308,13 @@ fn resolveExport(
 
 /// グローバル初期化式（const 式）を評価する。
 ///
+/// `funcs` はフル index 空間の関数マッピング（`ref.func` の解決用）。
 /// `globals` はフル index 空間のマッピング。`count` は「既に初期化済みの
 /// グローバル数」で、`global.get` が参照できるのはこれより小さい index のみ
 /// （後のグローバルはまだ値が確定していない）。
 fn evalConstExpr(
     st: *Store,
+    funcs: []const FuncAddr,
     globals: []const GlobalAddr,
     count: usize,
     bytes: []const u8,
@@ -299,7 +334,19 @@ fn evalConstExpr(
                 if (idx >= count) return error.InvalidGlobalIndex;
                 result = st.global(globals[idx]).value;
             },
-            0xD0, 0xD2 => return error.RefTypesUnsupported, // ref.null / ref.func
+            0xD0 => { // ref.null (heaptype)
+                const ht = try r.readByte();
+                result = switch (ht) {
+                    0x70 => .{ .funcref = null },
+                    0x6F => .{ .externref = null },
+                    else => return error.InvalidConstExpr,
+                };
+            },
+            0xD2 => { // ref.func (funcidx)
+                const idx = try r.readUleb32();
+                if (idx >= funcs.len) return error.InvalidFuncIndex;
+                result = .{ .funcref = funcs[idx] };
+            },
             else => return error.InvalidConstExpr,
         }
     }
@@ -419,6 +466,87 @@ test "instantiate global.get references earlier global" {
     try testing.expectEqual(Value{ .i32 = 7 }, st.global(inst.globals[1]).value);
 }
 
+test "instantiate global ref.null funcref" {
+    // (module (global funcref (ref.null funcref)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x06, 0x01, 0x70, 0x00, 0xD0, 0x70, 0x0B, // global: const funcref (ref.null funcref)
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.globals.len);
+    try testing.expect(st.global(inst.globals[0]).value.eql(.{ .funcref = null }));
+}
+
+test "instantiate global ref.func" {
+    // (module (func) (global funcref (ref.func 0)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // func: 1 (type 0)
+        0x06, 0x06, 0x01, 0x70, 0x00, 0xD2, 0x00, 0x0B, // global: const funcref (ref.func 0)
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.globals.len);
+    try testing.expect(st.global(inst.globals[0]).value.eql(.{ .funcref = inst.funcs[0] }));
+}
+
+test "instantiate global ref.func out of range" {
+    // (module (func) (global funcref (ref.func 5)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // func: 1 (type 0)
+        0x06, 0x06, 0x01, 0x70, 0x00, 0xD2, 0x05, 0x0B, // global: const funcref (ref.func 5)
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    try testing.expectError(error.InvalidFuncIndex, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+}
+
+test "instantiate elem expr form applies ref.func and ref.null" {
+    // (module (type (func)) (func) (table 2 funcref)
+    //   (elem (i32.const 0) funcref (ref.func 0) (ref.null funcref)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // func: 1 (type 0)
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x02, // table: 1, funcref, min 2
+        0x09, 0x0C, 0x01, 0x04, 0x41, 0x00, 0x0B, 0x02, 0xD2, 0x00, 0x0B, 0xD0, 0x70, 0x0B, // elem: flag 4, ref.func 0 + ref.null
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    const es = st.table(inst.tables[0]).elements.funcs;
+    try testing.expectEqual(inst.funcs[0], es[0].?);
+    try testing.expect(es[1] == null);
+}
+
 test "instantiate table is allocated and mapped" {
     // (module (table 1 funcref))
     const bytes = [_]u8{
@@ -435,8 +563,8 @@ test "instantiate table is allocated and mapped" {
     defer inst.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 1), inst.tables.len);
-    try testing.expectEqual(@as(usize, 1), st.table(inst.tables[0]).elements.len);
-    try testing.expect(st.table(inst.tables[0]).elements[0] == null);
+    try testing.expectEqual(@as(usize, 1), st.table(inst.tables[0]).elements.funcs.len);
+    try testing.expect(st.table(inst.tables[0]).elements.funcs[0] == null);
 }
 
 test "instantiate applies elem segment to table" {
@@ -459,7 +587,7 @@ test "instantiate applies elem segment to table" {
     defer inst.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 1), inst.tables.len);
-    try testing.expectEqual(inst.funcs[0], st.table(inst.tables[0]).elements[0].?);
+    try testing.expectEqual(inst.funcs[0], st.table(inst.tables[0]).elements.funcs[0].?);
 }
 
 test "instantiate elem segment out of bounds" {

@@ -22,8 +22,9 @@ pub const FuncType = struct {
     }
 };
 
-/// テーブル型。参照型（funcref/externref）は後で追加する。
+/// テーブル型。要素型（funcref/externref）とサイズ制限。
 pub const TableType = struct {
+    elem_type: ValType,
     limits: Limits,
 };
 
@@ -84,11 +85,21 @@ pub const FunctionBody = struct {
     code: []const u8,
 };
 
-/// 要素セグメント（MVP のアクティブ形式 flag 0 のみ）。
-/// テーブル 0 の `offset`（const 式）から `funcs`（関数インデックス）を並べる。
+/// 要素セグメントの初期化表現。
 pub const Elem = struct {
+    /// 適用先テーブルインデックス（flag 0/4 は 0（暗黙）、flag 6 は明示 tableidx）。
+    table_idx: u32,
+    /// オフセット（const 式）。
     offset: []const u8,
-    funcs: []const u32,
+    /// 要素の表現: funcidx ベクタ（flag 0）or 式ベクタ（flag 4/6）。
+    init: Init,
+
+    pub const Init = union(enum) {
+        /// 関数インデックスの列。
+        funcs: []const u32,
+        /// 各要素は const 式の生バイト列（末尾 0x0B を含む）。
+        exprs: []const []const u8,
+    };
 };
 
 /// データセグメント（MVP のアクティブ形式 flag 0 のみ）。

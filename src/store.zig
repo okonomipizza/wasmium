@@ -52,11 +52,33 @@ pub const GlobalInst = struct {
     mutable: bool,
 };
 
-/// テーブルインスタンス。`elements` は関数アドレス（null は未初期化）。
+/// テーブルインスタンス。`type.elem_type` に応じて funcref / externref の
+/// どちらかの要素列を保持する（テーブルは単一の要素型に固定される）。
 pub const TableInst = struct {
     type: TableType,
-    elements: []?FuncAddr,
+    elements: Elements,
+
+    pub const Elements = union(enum) {
+        /// funcref テーブル: 関数アドレス（null は未初期化 = ref.null）。
+        funcs: []?FuncAddr,
+        /// externref テーブル: ホスト不透明参照（null は ref.null）。
+        externs: []?*anyopaque,
+    };
+
+    pub fn len(self: *const TableInst) usize {
+        return switch (self.elements) {
+            .funcs => |e| e.len,
+            .externs => |e| e.len,
+        };
+    }
 };
+
+fn freeTableElements(alloc: std.mem.Allocator, e: TableInst.Elements) void {
+    switch (e) {
+        .funcs => |f| alloc.free(f),
+        .externs => |x| alloc.free(x),
+    }
+}
 
 /// 実行時の状態をまとめた直列化可能なデータ構造。
 ///
@@ -97,7 +119,7 @@ pub const Store = struct {
             self.alloc.free(m.data);
         }
         for (self.tables.items) |t| {
-            self.alloc.free(t.elements);
+            freeTableElements(self.alloc, t.elements);
         }
         self.mems.deinit(self.alloc);
         self.funcs.deinit(self.alloc);
@@ -143,9 +165,20 @@ pub const Store = struct {
     /// 最小サイズぶんの null 要素を確保する。
     pub fn allocateTable(self: *Store, table_type: TableType) std.mem.Allocator.Error!TableAddr {
         const min: usize = @intCast(table_type.limits.min);
-        const elements = try self.alloc.alloc(?FuncAddr, min);
-        errdefer self.alloc.free(elements);
-        @memset(elements, null);
+        const elements = switch (table_type.elem_type) {
+            .funcref => blk: {
+                const e = try self.alloc.alloc(?FuncAddr, min);
+                @memset(e, null);
+                break :blk TableInst.Elements{ .funcs = e };
+            },
+            .externref => blk: {
+                const e = try self.alloc.alloc(?*anyopaque, min);
+                @memset(e, null);
+                break :blk TableInst.Elements{ .externs = e };
+            },
+            else => unreachable, // テーブル要素型は funcref / externref のみ
+        };
+        errdefer freeTableElements(self.alloc, elements);
         try self.tables.append(self.alloc, .{ .type = table_type, .elements = elements });
         return @intCast(self.tables.items.len - 1);
     }
@@ -160,7 +193,7 @@ pub const Store = struct {
         tables_len: usize,
     ) void {
         for (self.mems.items[mems_len..]) |m| self.alloc.free(m.data);
-        for (self.tables.items[tables_len..]) |t| self.alloc.free(t.elements);
+        for (self.tables.items[tables_len..]) |t| freeTableElements(self.alloc, t.elements);
         self.funcs.shrinkRetainingCapacity(funcs_len);
         self.mems.shrinkRetainingCapacity(mems_len);
         self.globals.shrinkRetainingCapacity(globals_len);
@@ -196,6 +229,33 @@ pub const Store = struct {
         @memset(new_data[old_pages * PAGE_SIZE ..], 0);
         mi.data = new_data;
         return old_pages;
+    }
+
+    /// テーブルを delta 要素分拡張し、成功すれば旧サイズ（要素数）を返す。
+    /// 上限（max）超過時は null（table.grow は -1 を返す）。追加分は `init` で初期化。
+    /// `init` の型はテーブル要素型と一致していることを前提とする（validator 不在の制約）。
+    pub fn growTable(self: *Store, addr: TableAddr, delta: usize, init_val: Value) std.mem.Allocator.Error!?usize {
+        const ti = &self.tables.items[addr];
+        const old_len = ti.len();
+        const new_len = std.math.add(usize, old_len, delta) catch return null;
+        if (ti.type.limits.max) |max| {
+            if (new_len > max) return null;
+        }
+        switch (ti.elements) {
+            .funcs => |*f| {
+                const init_addr: ?FuncAddr = if (init_val == .funcref) init_val.funcref else null;
+                const new = try self.alloc.realloc(f.*, new_len);
+                @memset(new[old_len..], init_addr);
+                f.* = new;
+            },
+            .externs => |*x| {
+                const init_ptr: ?*anyopaque = if (init_val == .externref) init_val.externref else null;
+                const new = try self.alloc.realloc(x.*, new_len);
+                @memset(new[old_len..], init_ptr);
+                x.* = new;
+            },
+        }
+        return old_len;
     }
 };
 
@@ -247,11 +307,24 @@ test "allocateTable creates null elements of min size" {
     var s = Store.init(testing.allocator);
     defer s.deinit();
 
-    const t = try s.allocateTable(.{ .limits = .{ .min = 3, .max = null } });
+    const t = try s.allocateTable(.{ .elem_type = .funcref, .limits = .{ .min = 3, .max = null } });
     try testing.expectEqual(@as(TableAddr, 0), t);
     const table = s.table(t);
-    try testing.expectEqual(@as(usize, 3), table.elements.len);
-    for (table.elements) |e| {
+    try testing.expectEqual(@as(usize, 3), table.len());
+    for (table.elements.funcs) |e| {
+        try testing.expect(e == null);
+    }
+}
+
+test "allocateTable creates externref table of null elements" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const t = try s.allocateTable(.{ .elem_type = .externref, .limits = .{ .min = 2, .max = null } });
+    const table = s.table(t);
+    try testing.expectEqual(@as(usize, 2), table.len());
+    try testing.expect(table.elements == .externs);
+    for (table.elements.externs) |e| {
         try testing.expect(e == null);
     }
 }
@@ -263,7 +336,7 @@ test "rollbackTo removes added entries" {
     _ = try s.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
     _ = try s.allocateMem(.{ .limits = .{ .min = 1, .max = null } });
     _ = try s.allocateGlobal(.{ .value = .{ .i32 = 0 }, .mutable = false });
-    _ = try s.allocateTable(.{ .limits = .{ .min = 2, .max = null } });
+    _ = try s.allocateTable(.{ .elem_type = .funcref, .limits = .{ .min = 2, .max = null } });
 
     try testing.expectEqual(@as(usize, 1), s.funcs.items.len);
     try testing.expectEqual(@as(usize, 1), s.mems.items.len);
