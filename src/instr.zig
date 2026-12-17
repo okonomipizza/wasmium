@@ -530,6 +530,8 @@ pub const Instruction = union(enum) {
     return_,
     call: u32,
     call_indirect: CallIndirect,
+    return_call: u32,
+    return_call_indirect: CallIndirect,
 
     // parametric
     drop,
@@ -865,6 +867,11 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0x0F => .return_,
         0x10 => .{ .call = try r.readUleb32() },
         0x11 => .{ .call_indirect = .{
+            .type_idx = try r.readUleb32(),
+            .table_idx = try r.readUleb32(),
+        } },
+        0x12 => .{ .return_call = try r.readUleb32() },
+        0x13 => .{ .return_call_indirect = .{
             .type_idx = try r.readUleb32(),
             .table_idx = try r.readUleb32(),
         } },
@@ -1470,6 +1477,17 @@ test "decode typed select" {
     var d = try decodeWith(&code);
     defer d.deinit();
     try testing.expectEqual(Instruction{ .select_t = .i32 }, d.instructions[0]);
+}
+
+test "decode return_call and return_call_indirect" {
+    // return_call 3 ; return_call_indirect 1 2 ; end
+    const code = [_]u8{ 0x12, 0x03, 0x13, 0x01, 0x02, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 3), insns.len);
+    try testing.expectEqual(Instruction{ .return_call = 3 }, insns[0]);
+    try testing.expectEqual(Instruction{ .return_call_indirect = .{ .type_idx = 1, .table_idx = 2 } }, insns[1]);
 }
 
 test "decode table bulk ops" {

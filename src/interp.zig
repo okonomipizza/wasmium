@@ -286,6 +286,37 @@ pub const Interpreter = struct {
                     const call_args = try self.popArgs(a, n);
                     try self.enterFunction(a, callee, call_args);
                 },
+                .return_call => |func_idx| {
+                    const funcs = self.frames.items[self.frames.items.len - 1].inst.funcs;
+                    if (func_idx >= funcs.len) return error.InvalidFuncIndex;
+                    const callee = funcs[func_idx];
+                    const n = self.store.func(callee).type.params.len;
+                    const call_args = try self.popArgs(a, n);
+                    if (try self.tailCall(a, callee, call_args)) return;
+                },
+                .return_call_indirect => |ci| {
+                    const frame = &self.frames.items[self.frames.items.len - 1];
+                    const mod = self.modules[frame.module_idx];
+                    if (ci.type_idx >= mod.types.len) return error.InvalidTypeIndex;
+                    const expected = mod.types[ci.type_idx];
+
+                    if (ci.table_idx >= frame.inst.tables.len) return error.InvalidTableIndex;
+                    const table = self.store.table(frame.inst.tables[ci.table_idx]);
+                    const elements = switch (table.elements) {
+                        .funcs => |es| es,
+                        .externs => return error.IndirectCallTypeMismatch,
+                    };
+
+                    const idx: u64 = self.popAddr(table.type.limits.addr_type);
+                    if (idx >= elements.len) return error.UndefinedElement;
+                    const callee = elements[@intCast(idx)] orelse return error.UndefinedElement;
+
+                    if (!self.store.func(callee).type.eql(expected)) return error.IndirectCallTypeMismatch;
+
+                    const n = expected.params.len;
+                    const call_args = try self.popArgs(a, n);
+                    if (try self.tailCall(a, callee, call_args)) return;
+                },
 
                 // parametric
                 .drop => _ = self.stack.pop(),
@@ -900,6 +931,30 @@ pub const Interpreter = struct {
                 try self.stack.appendSlice(self.alloc, results);
             },
         }
+    }
+
+    /// 末尾呼び出し（return_call / return_call_indirect 共通）。
+    /// `args` は pop 済み。現在フレーム F を callee で置き換える:
+    /// 値スタックを F の func ブロックの stack_base まで、controls を F の
+    /// control_base まで切り詰め、新フレームの ret_pc は F の ret_pc を引き継ぐ。
+    /// ホスト関数への末尾呼び出しはフレームを置き換えず、結果を残して F を抜ける。
+    /// ルートフレームが戻ったら true（呼び出し側は run を終える）。
+    fn tailCall(self: *Interpreter, a: std.mem.Allocator, callee: FuncAddr, args: []const Value) Error!bool {
+        const frame = self.frames.items[self.frames.items.len - 1];
+        const func_control = self.controls.items[frame.control_base];
+        self.stack.items.len = func_control.stack_base;
+        self.controls.items.len = frame.control_base;
+
+        if (self.store.func(callee).code == .wasm) {
+            // フレーム置き換え: F を pop し、callee の ret_pc に F の ret_pc を引き継ぐ。
+            self.pc = frame.ret_pc;
+            _ = self.frames.pop();
+            try self.enterFunction(a, callee, args);
+            return false;
+        }
+        // ホスト関数: F のメモリ文脈で実行し、結果を残して F を抜ける。
+        try self.enterFunction(a, callee, args);
+        return self.leaveFunction();
     }
 
     fn pushFrame(self: *Interpreter, code: []const Instruction, locals: []Value, inst: *const Instance, module_idx: u32, result_arity: usize) Error!void {
@@ -2812,6 +2867,51 @@ test "recursive call computes factorial" {
     try testing.expectEqual(Value{ .i32 = 120 }, r[0]);
 }
 
+test "return_call invokes function and returns its result" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x12, 0x01, 0x0B } }, // return_call 1; end
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x0B } }, // i32.const 42; end
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "return_call passes arguments and returns result" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x03, 0x41, 0x04, 0x12, 0x01, 0x0B } }, // i32.const 3; i32.const 4; return_call 1
+        .{ .params = &.{ .i32, .i32 }, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B } }, // local.get 0; local.get 1; i32.add
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "return_call returns to the original caller" {
+    // func 0 → call 1; func 1 → return_call 2; func 2 → i32.const 42。
+    // func 2 は func 1 を介さず func 0 へ直接返る（ret_pc 引き継ぎの検証）。
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x10, 0x01, 0x0B } }, // call 1; end
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x12, 0x02, 0x0B } }, // return_call 2; end
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x0B } }, // i32.const 42; end
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "return_call inside loop block replaces frame" {
+    // return_call はループ制御を含む controls を control_base まで切り詰めるため、
+    // loop ブロック内でも正しく関数全体を置き換える。
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x03, 0x40, 0x12, 0x01, 0x0B, 0x0B } }, // loop; return_call 1; end; end
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x0B } }, // i32.const 42; end
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
 /// メモリ + グローバル + 1 関数のフィクスチャ。
 /// Store は testing.allocator（realloc 対応）、Module/Instance は arena。
 const MemFixture = struct {
@@ -3670,6 +3770,38 @@ test "call_indirect invokes function through table" {
     fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
     const r = try fx.interp.invoke(fx.addrs[1], &.{});
     try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "return_call_indirect invokes function through table" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } }, // local.get 0; end
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x41, 0x00, 0x13, 0x00, 0x00, 0x0B } }, // i32.const 42; i32.const 0; return_call_indirect 0 0
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
+    const r = try fx.interp.invoke(fx.addrs[1], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "return_call_indirect type mismatch traps" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x07, 0x0B } }, // type 0: () -> i32
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x00, 0x13, 0x00, 0x00, 0x0B } }, // caller: i32.const 0; return_call_indirect 0 0
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } }, // type 2: (i32) -> i32 (mismatch)
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[2];
+    try testing.expectError(error.IndirectCallTypeMismatch, fx.interp.invoke(fx.addrs[1], &.{}));
+}
+
+test "return_call_indirect null element traps" {
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } }, // type 0: (i32) -> i32
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x41, 0x00, 0x13, 0x00, 0x00, 0x0B } }, // caller: i32.const 42; i32.const 0; return_call_indirect 0 0
+    }, 1);
+    defer fx.deinit();
+    // テーブル要素はデフォルトで null → UndefinedElement。
+    try testing.expectError(error.UndefinedElement, fx.interp.invoke(fx.addrs[1], &.{}));
 }
 
 test "call_indirect type mismatch traps" {
@@ -5105,6 +5237,20 @@ fn hostAdd(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
     results[0] = .{ .i32 = args[0].i32 + args[1].i32 };
 }
 
+/// 現在のフレーム数を i32 で返すホスト関数（末尾再帰の深さ観測用）。
+fn recordFrameCount(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = args;
+    const interp: *Interpreter = @ptrCast(@alignCast(ctx.userdata.?));
+    results[0] = .{ .i32 = @intCast(interp.frames.items.len) };
+}
+
+/// 定数 i32 42 を返すホスト関数（末尾呼び出しの結果配置検証用）。
+fn hostConst42(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
+    _ = ctx;
+    _ = args;
+    results[0] = .{ .i32 = 42 };
+}
+
 test "invoke host function directly" {
     const host_funcs = [_]HostFunc{
         .{ .type = .{ .params = &.{.i32}, .results = &.{.i32} }, .func = hostIdentity },
@@ -5182,6 +5328,185 @@ test "call host function from wasm" {
 
     const r = try interp.invoke(caller_addr, &.{});
     try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "tail recursion does not grow the frame stack" {
+    // func 0 (n i32) -> i32:
+    //   n == 0 なら call 1（ホスト、フレーム数を返す）、
+    //   そうでなければ return_call 0 (n - 1)。
+    // 正しい末尾呼び出しなら再帰が深くなっても frames は 1 のまま。
+    var host_funcs = [_]HostFunc{
+        .{ .type = .{ .params = &.{}, .results = &.{.i32} }, .func = recordFrameCount },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    const rec_addr = try st.allocateFunc(.{ .type = .{ .params = &.{.i32}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
+
+    const types = try a.alloc(FuncType, 1);
+    types[0] = .{ .params = &.{.i32}, .results = &.{.i32} };
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = &.{}, .code = &.{
+        0x20, 0x00, 0x45, 0x04, 0x7F, 0x10, 0x01, 0x05, 0x20, 0x00, 0x41, 0x01, 0x6B, 0x12, 0x00, 0x0B, 0x0B,
+    } }; // local.get 0; i32.eqz; if (result i32) call 1 else local.get 0; i32.const 1; i32.sub; return_call 0; end; end
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const ifuncs = try a.alloc(FuncAddr, 2);
+    ifuncs[0] = rec_addr;
+    ifuncs[1] = host_addr;
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &host_funcs);
+    defer interp.deinit();
+    host_funcs[0].userdata = @ptrCast(&interp);
+
+    const r = try interp.invoke(rec_addr, &.{.{ .i32 = 100_000 }});
+    // ベースケース到達時のフレーム数（ホストが返す値）が 1 であることを検証。
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+const HostCallFixture = struct {
+    arena: std.heap.ArenaAllocator,
+    interp: Interpreter,
+    addrs: []const FuncAddr, // 先頭 specs.len 個が wasm、末尾が host
+
+    fn deinit(self: *HostCallFixture) void {
+        self.interp.deinit();
+        self.arena.deinit();
+    }
+};
+
+/// 末尾呼び出し→ホスト関数のテスト用フィクスチャ。
+/// specs[i] は各 wasm 関数（関数 i は型 i）。加えて host（関数 index = specs.len）を
+/// func 空間末尾に置く。host は host_type / host_fn を持つ。
+fn makeHostCallFixture(
+    comptime specs: []const struct {
+        params: []const ValType,
+        results: []const ValType,
+        code: []const u8,
+    },
+    host_type: module.FuncType,
+    host_fn: *const fn (ctx: HostCtx, args: []const Value, results: []Value) Error!void,
+) !HostCallFixture {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const n = specs.len;
+
+    const st = try a.create(Store);
+    st.* = Store.init(a);
+    const addrs = try a.alloc(FuncAddr, n + 1);
+    const types = try a.alloc(module.FuncType, n);
+    const funcs = try a.alloc(u32, n);
+    const bodies = try a.alloc(FunctionBody, n);
+    for (0..n) |i| {
+        const ft = module.FuncType{ .params = specs[i].params, .results = specs[i].results };
+        types[i] = ft;
+        funcs[i] = @intCast(i);
+        addrs[i] = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = @intCast(i) } } });
+        bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
+    }
+    addrs[n] = try st.allocateFunc(.{ .type = host_type, .code = .{ .host = 0 } });
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = addrs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const host_funcs = try a.alloc(HostFunc, 1);
+    host_funcs[0] = .{ .type = host_type, .func = host_fn };
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, host_funcs);
+    return .{ .arena = arena, .interp = interp, .addrs = addrs };
+}
+
+test "return_call to host function returns its result" {
+    var fx = try makeHostCallFixture(
+        &.{
+            .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x12, 0x01, 0x0B } }, // return_call 1; end
+        },
+        .{ .params = &.{}, .results = &.{.i32} },
+        hostConst42,
+    );
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "return_call from nested frame to host returns to original caller" {
+    var fx = try makeHostCallFixture(
+        &.{
+            .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x10, 0x01, 0x0B } }, // func 0: call 1; end
+            .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x12, 0x02, 0x0B } }, // func 1: return_call 2 (host); end
+        },
+        .{ .params = &.{}, .results = &.{.i32} },
+        hostConst42,
+    );
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
 }
 
 test "host invoke reuses interpreter after wasm trap" {
