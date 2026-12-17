@@ -25,7 +25,7 @@ pub const magic: []const u8 = "wsmp";
 ///   - v1: 初期版（MVP のみ）。
 ///   - v2: reference types 対応（ValType / Value / Table に funcref/externref、
 ///         Elem に式形式、TableType に要素型を追加）。
-pub const format_version: u32 = 3;
+pub const format_version: u32 = 4;
 
 /// ヘッダの TLV セクション種別。
 const SECTION_ENGINE_VERSION: u8 = 1;
@@ -258,7 +258,7 @@ fn writeGlobal(w: *Writer, g: store.GlobalInst) SerializeError!void {
 }
 
 fn writeValue(w: *Writer, v: Value) SerializeError!void {
-    // タグは ValType の enum 順（i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5）。
+    // タグは ValType の enum 順（i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5, v128=6）。
     // 浮動小数は @bitCast で生ビットを保存（NaN ペイロード・±0 を壊さない）。
     // funcref は null フラグ + 関数アドレス。externref はポインタであり直列化不可。
     try w.byte(@intFromEnum(std.meta.activeTag(v)));
@@ -276,6 +276,7 @@ fn writeValue(w: *Writer, v: Value) SerializeError!void {
             }
         },
         .externref => return error.ExternRefNotSerializable,
+        .v128 => |x| try w.bytes(&x),
     }
 }
 
@@ -362,7 +363,7 @@ const Reader = struct {
 };
 
 fn decodeValType(b: u8) DeserializeError!ValType {
-    // ValType は enum(u8) で i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5。
+    // ValType は enum(u8) で i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5, v128=6。
     return switch (b) {
         @intFromEnum(ValType.i32) => .i32,
         @intFromEnum(ValType.i64) => .i64,
@@ -370,6 +371,7 @@ fn decodeValType(b: u8) DeserializeError!ValType {
         @intFromEnum(ValType.f64) => .f64,
         @intFromEnum(ValType.funcref) => .funcref,
         @intFromEnum(ValType.externref) => .externref,
+        @intFromEnum(ValType.v128) => .v128,
         else => error.InvalidValType,
     };
 }
@@ -487,6 +489,12 @@ fn readValue(r: *Reader) DeserializeError!Value {
         // externref は直列化されない（writeValue が error を返す）ため、
         // snapshot 中に externref が現れたら不正入力とみなす。
         @intFromEnum(ValType.externref) => error.InvalidValType,
+        @intFromEnum(ValType.v128) => blk: {
+            const bytes = try r.take(16);
+            var v: [16]u8 = undefined;
+            @memcpy(&v, bytes);
+            break :blk Value{ .v128 = v };
+        },
         else => error.InvalidValType,
     };
 }
@@ -1330,6 +1338,22 @@ test "roundtrip preserves float bits (NaN payload and -0)" {
     try testing.expectEqual(s_f64, d_f64);
 }
 
+test "roundtrip preserves v128 bits" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const v = [16]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255 };
+    _ = try s.allocateGlobal(.{ .value = .{ .v128 = v }, .mutable = false });
+
+    const bytes = try serializeStore(testing.allocator, &s);
+    defer testing.allocator.free(bytes);
+
+    var d = try deserializeStore(testing.allocator, bytes);
+    defer d.deinit();
+
+    try testing.expectEqualSlices(u8, &v, &d.globals.items[0].value.v128);
+}
+
 test "roundtrip preserves funcref global" {
     var s = Store.init(testing.allocator);
     defer s.deinit();
@@ -1498,12 +1522,13 @@ test "decodeValType rejects invalid tags" {
     try testing.expectEqual(ValType.f64, try decodeValType(3));
     try testing.expectEqual(ValType.funcref, try decodeValType(4));
     try testing.expectEqual(ValType.externref, try decodeValType(5));
-    try testing.expectError(error.InvalidValType, decodeValType(6));
+    try testing.expectEqual(ValType.v128, try decodeValType(6));
+    try testing.expectError(error.InvalidValType, decodeValType(7));
     try testing.expectError(error.InvalidValType, decodeValType(255));
 }
 
 test "readValue rejects invalid tag" {
-    var r = Reader{ .bytes = &.{6} };
+    var r = Reader{ .bytes = &.{7} };
     try testing.expectError(error.InvalidValType, readValue(&r));
 }
 

@@ -12,9 +12,10 @@ pub const ValType = enum(u8) {
     f64,
     funcref,
     externref,
+    v128,
 
     /// バイナリ形式の 1 バイトからデコードする。
-    /// 0x7F=i32, 0x7E=i64, 0x7D=f32, 0x7C=f64, 0x70=funcref, 0x6F=externref。
+    /// 0x7F=i32, 0x7E=i64, 0x7D=f32, 0x7C=f64, 0x70=funcref, 0x6F=externref, 0x7B=v128。
     pub fn fromByte(byte: u8) error{InvalidValueType}!ValType {
         return switch (byte) {
             0x7F => .i32,
@@ -23,6 +24,7 @@ pub const ValType = enum(u8) {
             0x7C => .f64,
             0x70 => .funcref,
             0x6F => .externref,
+            0x7B => .v128,
             else => error.InvalidValueType,
         };
     }
@@ -36,6 +38,7 @@ pub const ValType = enum(u8) {
             .f64 => 0x7C,
             .funcref => 0x70,
             .externref => 0x6F,
+            .v128 => 0x7B,
         };
     }
 
@@ -58,6 +61,8 @@ pub const Value = union(ValType) {
     funcref: ?store.FuncAddr,
     /// 外部参照（ホスト不透明参照）。null は ref.null。
     externref: ?*anyopaque,
+    /// 128 ビットベクトル。16 バイトの生ビット列（レーン解釈前の即値そのまま）。
+    v128: [16]u8,
 
     /// この値の型タグを返す。
     pub fn valType(self: Value) ValType {
@@ -79,6 +84,7 @@ pub const Value = union(ValType) {
             .f64 => |v| v == other.f64,
             .funcref => |v| v == other.funcref,
             .externref => |v| v == other.externref,
+            .v128 => |v| std.mem.eql(u8, &v, &other.v128),
         };
     }
 
@@ -100,6 +106,7 @@ pub const Value = union(ValType) {
             .externref => |v| {
                 if (v) |p| try writer.print("externref({x})", .{@intFromPtr(p)}) else try writer.writeAll("externref(null)");
             },
+            .v128 => |v| try writer.print("v128({s})", .{std.fmt.fmtSliceHexLower(&v)}),
         }
     }
 };
@@ -137,7 +144,7 @@ test "f32 +0 and -0 are equal" {
 }
 
 test "ValType byte roundtrip" {
-    const cases = [_]u8{ 0x7F, 0x7E, 0x7D, 0x7C, 0x70, 0x6F };
+    const cases = [_]u8{ 0x7F, 0x7E, 0x7D, 0x7C, 0x70, 0x6F, 0x7B };
     for (cases) |b| {
         const t = try ValType.fromByte(b);
         try testing.expectEqual(b, t.toByte());
@@ -147,8 +154,10 @@ test "ValType byte roundtrip" {
 test "ValType funcref and externref decode" {
     try testing.expectEqual(ValType.funcref, try ValType.fromByte(0x70));
     try testing.expectEqual(ValType.externref, try ValType.fromByte(0x6F));
+    try testing.expectEqual(ValType.v128, try ValType.fromByte(0x7B));
     try testing.expectEqual(@as(u8, 0x70), ValType.funcref.toByte());
     try testing.expectEqual(@as(u8, 0x6F), ValType.externref.toByte());
+    try testing.expectEqual(@as(u8, 0x7B), ValType.v128.toByte());
 }
 
 test "ValType isRef" {
@@ -158,8 +167,8 @@ test "ValType isRef" {
 }
 
 test "ValType fromByte rejects invalid byte" {
-    try testing.expectError(error.InvalidValueType, ValType.fromByte(0x7B));
     try testing.expectError(error.InvalidValueType, ValType.fromByte(0x00));
+    try testing.expectError(error.InvalidValueType, ValType.fromByte(0x6E));
 }
 
 test "reference values are equal by identity" {
@@ -167,4 +176,11 @@ test "reference values are equal by identity" {
     try testing.expect((Value{ .funcref = 7 }).eql(Value{ .funcref = 7 }));
     try testing.expect(!(Value{ .funcref = 7 }).eql(Value{ .funcref = 8 }));
     try testing.expect((Value{ .externref = null }).eql(Value{ .externref = null }));
+}
+
+test "v128 values are equal by bit pattern" {
+    const a = [16]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const b = [16]u8{ 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 };
+    try testing.expect((Value{ .v128 = a }).eql(Value{ .v128 = a }));
+    try testing.expect(!(Value{ .v128 = a }).eql(Value{ .v128 = b }));
 }

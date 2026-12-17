@@ -387,6 +387,14 @@ fn evalConstExpr(
                 if (idx >= funcs.len) return error.InvalidFuncIndex;
                 result = .{ .funcref = funcs[idx] };
             },
+            0xFD => { // v128.const（サブオペコード 0x0C + 16 バイト）
+                const sub = try r.readUleb32();
+                if (sub != 0x0C) return error.InvalidConstExpr;
+                const b = try r.readBytes(16);
+                var v: [16]u8 = undefined;
+                @memcpy(&v, b);
+                result = .{ .v128 = v };
+            },
             else => return error.InvalidConstExpr,
         }
     }
@@ -483,6 +491,36 @@ test "instantiate global evaluates const initializer" {
     try testing.expectEqual(@as(usize, 1), inst.globals.len);
     try testing.expectEqual(Value{ .i32 = 42 }, st.global(inst.globals[0]).value);
     try testing.expect(st.global(inst.globals[0]).mutable);
+}
+
+test "instantiate v128 global evaluates v128.const" {
+    // (module (global v128 (v128.const i8x16 0..15)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x16, 0x01, 0x7B, 0x00, // global: count=1, v128, immutable
+        0xFD, 0x0C, // v128.const
+        0x00, 0x01,
+        0x02, 0x03,
+        0x04, 0x05,
+        0x06, 0x07,
+        0x08, 0x09,
+        0x0A, 0x0B,
+        0x0C, 0x0D,
+        0x0E, 0x0F,
+        0x0B, // end
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.globals.len);
+    const expected = [16]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    try testing.expectEqualSlices(u8, &expected, &st.global(inst.globals[0]).value.v128);
 }
 
 test "instantiate global.get references earlier global" {

@@ -435,6 +435,11 @@ pub const Decoder = struct {
                 0x23 => _ = try sr.readUleb32(), // global.get
                 0xD0 => _ = try sr.readByte(), // ref.null (heaptype)
                 0xD2 => _ = try sr.readUleb32(), // ref.func
+                0xFD => { // v128.const（サブオペコード 0x0C + 16 バイト）
+                    const sub = try sr.readUleb32();
+                    if (sub != 0x0C) return error.InvalidConstExpr;
+                    _ = try sr.readBytes(16);
+                },
                 else => return error.InvalidConstExpr,
             }
         }
@@ -546,6 +551,35 @@ test "decode module with memory, global, and export" {
     try testing.expectEqual(@as(usize, 1), m.exports.len);
     try testing.expectEqualStrings("g", m.exports[0].name);
     try testing.expectEqual(ExportDesc{ .global = 0 }, m.exports[0].desc);
+}
+
+test "decode v128.const global init" {
+    // global セクションのみ: v128 グローバル（init = v128.const 0x00..0x0F）。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x06, 0x16, 0x01, 0x7B, 0x00, // global: count=1, v128, immutable
+        0xFD, 0x0C, // v128.const
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, // 16 バイトの生ビット
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x0B, // end
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+
+    try testing.expectEqual(@as(usize, 1), m.globals.len);
+    try testing.expectEqual(ValType.v128, m.globals[0].type.val_type);
+    const expected = [_]u8{ 0xFD, 0x0C, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x0B };
+    try testing.expectEqualSlices(u8, &expected, m.globals[0].init);
+}
+
+test "decode rejects non-const v128 in global init" {
+    // グローバル init に v128.add（0xFD 0xEE）は許可されない。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x06, 0x01, 0x7B, 0x00, 0xFD, 0xEE, 0x0B,
+    };
+    try testing.expectError(error.InvalidConstExpr, decodeWith(&bytes));
 }
 
 test "decode rejects invalid magic" {

@@ -383,7 +383,7 @@ fn readBlockType(r: *Reader) Error!BlockType {
         _ = try r.readByte();
         return .empty;
     }
-    if (b == 0x7F or b == 0x7E or b == 0x7D or b == 0x7C or b == 0x70 or b == 0x6F) {
+    if (b == 0x7F or b == 0x7E or b == 0x7D or b == 0x7C or b == 0x70 or b == 0x6F or b == 0x7B) {
         return .{ .value = try ValType.fromByte(try r.readByte()) };
     }
     // それ以外は s33 の type index（多値ブロック）。先頭バイトも含めて LEB として読む。
@@ -756,6 +756,14 @@ test "decode block with externref value type" {
     var d = try decodeWith(&code);
     defer d.deinit();
     try testing.expectEqual(BlockType{ .value = .externref }, d.instructions[0].block.block_type);
+}
+
+test "decode block with v128 value type" {
+    // block (result v128) ; end ; end — 0x7B は v128 ブロック型。
+    const code = [_]u8{ 0x02, 0x7B, 0x0B, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(BlockType{ .value = .v128 }, d.instructions[0].block.block_type);
 }
 
 test "decode rejects negative block type index" {

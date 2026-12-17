@@ -1240,6 +1240,7 @@ fn zeroValue(t: ValType) Value {
         .f64 => .{ .f64 = 0 },
         .funcref => .{ .funcref = null },
         .externref => .{ .externref = null },
+        .v128 => .{ .v128 = @splat(0) },
     };
 }
 
