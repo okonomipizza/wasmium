@@ -86,10 +86,86 @@ pub const SimdImm = enum { none, lane, shuffle, memarg, const16 };
 pub const SimdLane = enum { i8x16, i16x8, i32x4, i64x2, f32x4, f64x2 };
 
 /// SIMD 実行形状。実行 dispatch の分岐軸。
-pub const SimdShape = enum { const16, splat, extract, replace, shuffle, swizzle };
+pub const SimdShape = enum {
+    const16,
+    splat,
+    extract,
+    replace,
+    shuffle,
+    swizzle,
+    unary,
+    binary,
+    ternary,
+    cmp,
+    reduce,
+    load,
+    store,
+};
 
 /// extract レーンの符号拡張（signed / unsigned）。extract 以外は none。
+/// 比較・min/max・飽和加減算でも signed / unsigned を表す。
 pub const SimdSign = enum { signed, unsigned, none };
+
+/// SIMD 演算族。unary/binary/ternary/cmp/reduce の具体的な演算。
+pub const SimdFamily = enum {
+    none,
+    // 整数 wrapping 算術（add/sub/mul）と浮動小数算術（add/sub/mul/div）。
+    add,
+    sub,
+    mul,
+    div,
+    // 単項：neg（符号ビット反転／wrapping 負値）、abs（符号ビットクリア／wrapping 絶対値）、popcnt。
+    neg,
+    abs,
+    popcnt,
+    // 最小・最大（整数は signed/unsigned、浮動小数は NaN 伝播 or pseudo）。
+    min,
+    max,
+    pmin,
+    pmax,
+    // 浮動小数丸め（単項）。
+    sqrt,
+    ceil,
+    floor,
+    trunc,
+    nearest,
+    // 比較。
+    eq,
+    ne,
+    lt,
+    gt,
+    le,
+    ge,
+    // 飽和加減算。
+    add_sat,
+    sub_sat,
+    // シフト（シフト量はスタックの i32）。
+    shl,
+    shr_s,
+    shr_u,
+    // 特殊整数演算。
+    avgr_u,
+    q15mulr_sat_s,
+    dot_i16x8_s,
+    // 拡張（widening）演算。ソースは result lane の半分幅・倍レーン。
+    extadd_pairwise_s,
+    extadd_pairwise_u,
+    extmul_low_s,
+    extmul_high_s,
+    extmul_low_u,
+    extmul_high_u,
+    // ビット演算。
+    bitand,
+    bitor,
+    bitxor,
+    bitandnot,
+    bitnot,
+    bitselect,
+    // リダクション。
+    any_true,
+    all_true,
+    bitmask,
+};
 
 /// SIMD 命令 1 個分のメタデータ。decode と実行が同じ表を共有する。
 pub const SimdDef = struct {
@@ -97,6 +173,7 @@ pub const SimdDef = struct {
     imm: SimdImm,
     shape: SimdShape,
     lane: SimdLane,
+    family: SimdFamily = .none,
     sign: SimdSign = .none,
 };
 
@@ -141,6 +218,195 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0x20, .imm = .lane, .shape = .replace, .lane = .f32x4 }, // f32x4.replace_lane
     .{ .op = 0x21, .imm = .lane, .shape = .extract, .lane = .f64x2 }, // f64x2.extract_lane
     .{ .op = 0x22, .imm = .lane, .shape = .replace, .lane = .f64x2 }, // f64x2.replace_lane
+
+    // ---- 比較（cmp）----
+    .{ .op = 0x23, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .eq },
+    .{ .op = 0x24, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .ne },
+    .{ .op = 0x25, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .lt, .sign = .signed },
+    .{ .op = 0x26, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .lt, .sign = .unsigned },
+    .{ .op = 0x27, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .gt, .sign = .signed },
+    .{ .op = 0x28, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .gt, .sign = .unsigned },
+    .{ .op = 0x29, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .le, .sign = .signed },
+    .{ .op = 0x2A, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .le, .sign = .unsigned },
+    .{ .op = 0x2B, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .ge, .sign = .signed },
+    .{ .op = 0x2C, .imm = .none, .shape = .cmp, .lane = .i8x16, .family = .ge, .sign = .unsigned },
+    .{ .op = 0x2D, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .eq },
+    .{ .op = 0x2E, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .ne },
+    .{ .op = 0x2F, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .lt, .sign = .signed },
+    .{ .op = 0x30, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .lt, .sign = .unsigned },
+    .{ .op = 0x31, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .gt, .sign = .signed },
+    .{ .op = 0x32, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .gt, .sign = .unsigned },
+    .{ .op = 0x33, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .le, .sign = .signed },
+    .{ .op = 0x34, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .le, .sign = .unsigned },
+    .{ .op = 0x35, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .ge, .sign = .signed },
+    .{ .op = 0x36, .imm = .none, .shape = .cmp, .lane = .i16x8, .family = .ge, .sign = .unsigned },
+    .{ .op = 0x37, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .eq },
+    .{ .op = 0x38, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .ne },
+    .{ .op = 0x39, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .lt, .sign = .signed },
+    .{ .op = 0x3A, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .lt, .sign = .unsigned },
+    .{ .op = 0x3B, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .gt, .sign = .signed },
+    .{ .op = 0x3C, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .gt, .sign = .unsigned },
+    .{ .op = 0x3D, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .le, .sign = .signed },
+    .{ .op = 0x3E, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .le, .sign = .unsigned },
+    .{ .op = 0x3F, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .ge, .sign = .signed },
+    .{ .op = 0x40, .imm = .none, .shape = .cmp, .lane = .i32x4, .family = .ge, .sign = .unsigned },
+    .{ .op = 0x41, .imm = .none, .shape = .cmp, .lane = .f32x4, .family = .eq },
+    .{ .op = 0x42, .imm = .none, .shape = .cmp, .lane = .f32x4, .family = .ne },
+    .{ .op = 0x43, .imm = .none, .shape = .cmp, .lane = .f32x4, .family = .lt },
+    .{ .op = 0x44, .imm = .none, .shape = .cmp, .lane = .f32x4, .family = .gt },
+    .{ .op = 0x45, .imm = .none, .shape = .cmp, .lane = .f32x4, .family = .le },
+    .{ .op = 0x46, .imm = .none, .shape = .cmp, .lane = .f32x4, .family = .ge },
+    .{ .op = 0x47, .imm = .none, .shape = .cmp, .lane = .f64x2, .family = .eq },
+    .{ .op = 0x48, .imm = .none, .shape = .cmp, .lane = .f64x2, .family = .ne },
+    .{ .op = 0x49, .imm = .none, .shape = .cmp, .lane = .f64x2, .family = .lt },
+    .{ .op = 0x4A, .imm = .none, .shape = .cmp, .lane = .f64x2, .family = .gt },
+    .{ .op = 0x4B, .imm = .none, .shape = .cmp, .lane = .f64x2, .family = .le },
+    .{ .op = 0x4C, .imm = .none, .shape = .cmp, .lane = .f64x2, .family = .ge },
+
+    // ---- ビット演算 ----
+    .{ .op = 0x4D, .imm = .none, .shape = .unary, .lane = .i8x16, .family = .bitnot },
+    .{ .op = 0x4E, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .bitand },
+    .{ .op = 0x4F, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .bitandnot },
+    .{ .op = 0x50, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .bitor },
+    .{ .op = 0x51, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .bitxor },
+    .{ .op = 0x52, .imm = .none, .shape = .ternary, .lane = .i8x16, .family = .bitselect },
+    .{ .op = 0x53, .imm = .none, .shape = .reduce, .lane = .i8x16, .family = .any_true },
+
+    // ---- i8x16 ----
+    .{ .op = 0x60, .imm = .none, .shape = .unary, .lane = .i8x16, .family = .abs },
+    .{ .op = 0x61, .imm = .none, .shape = .unary, .lane = .i8x16, .family = .neg },
+    .{ .op = 0x62, .imm = .none, .shape = .unary, .lane = .i8x16, .family = .popcnt },
+    .{ .op = 0x63, .imm = .none, .shape = .reduce, .lane = .i8x16, .family = .all_true },
+    .{ .op = 0x64, .imm = .none, .shape = .reduce, .lane = .i8x16, .family = .bitmask },
+    .{ .op = 0x6B, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .shl },
+    .{ .op = 0x6C, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .shr_s },
+    .{ .op = 0x6D, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .shr_u },
+    .{ .op = 0x6E, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .add },
+    .{ .op = 0x6F, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .add_sat, .sign = .signed },
+    .{ .op = 0x70, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .add_sat, .sign = .unsigned },
+    .{ .op = 0x71, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .sub },
+    .{ .op = 0x72, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .sub_sat, .sign = .signed },
+    .{ .op = 0x73, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .sub_sat, .sign = .unsigned },
+    .{ .op = 0x76, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .min, .sign = .signed },
+    .{ .op = 0x77, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .min, .sign = .unsigned },
+    .{ .op = 0x78, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .max, .sign = .signed },
+    .{ .op = 0x79, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .max, .sign = .unsigned },
+    .{ .op = 0x7B, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .avgr_u },
+
+    // ---- extadd_pairwise（widening 加算）----
+    .{ .op = 0x7C, .imm = .none, .shape = .unary, .lane = .i16x8, .family = .extadd_pairwise_s },
+    .{ .op = 0x7D, .imm = .none, .shape = .unary, .lane = .i16x8, .family = .extadd_pairwise_u },
+    .{ .op = 0x7E, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .extadd_pairwise_s },
+    .{ .op = 0x7F, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .extadd_pairwise_u },
+
+    // ---- i16x8 ----
+    .{ .op = 0x80, .imm = .none, .shape = .unary, .lane = .i16x8, .family = .abs },
+    .{ .op = 0x81, .imm = .none, .shape = .unary, .lane = .i16x8, .family = .neg },
+    .{ .op = 0x82, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .q15mulr_sat_s },
+    .{ .op = 0x83, .imm = .none, .shape = .reduce, .lane = .i16x8, .family = .all_true },
+    .{ .op = 0x84, .imm = .none, .shape = .reduce, .lane = .i16x8, .family = .bitmask },
+    .{ .op = 0x8B, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .shl },
+    .{ .op = 0x8C, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .shr_s },
+    .{ .op = 0x8D, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .shr_u },
+    .{ .op = 0x8E, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .add },
+    .{ .op = 0x8F, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .add_sat, .sign = .signed },
+    .{ .op = 0x90, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .add_sat, .sign = .unsigned },
+    .{ .op = 0x91, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .sub },
+    .{ .op = 0x92, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .sub_sat, .sign = .signed },
+    .{ .op = 0x93, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .sub_sat, .sign = .unsigned },
+    .{ .op = 0x95, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .mul },
+    .{ .op = 0x96, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .min, .sign = .signed },
+    .{ .op = 0x97, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .min, .sign = .unsigned },
+    .{ .op = 0x98, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .max, .sign = .signed },
+    .{ .op = 0x99, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .max, .sign = .unsigned },
+    .{ .op = 0x9B, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .avgr_u },
+
+    // ---- extmul（widening 乗算）i16x8 = i8x16 × i8x16 ----
+    .{ .op = 0x9C, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .extmul_low_s },
+    .{ .op = 0x9D, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .extmul_high_s },
+    .{ .op = 0x9E, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .extmul_low_u },
+    .{ .op = 0x9F, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .extmul_high_u },
+
+    // ---- i32x4 ----
+    .{ .op = 0xA0, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .abs },
+    .{ .op = 0xA1, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .neg },
+    .{ .op = 0xA3, .imm = .none, .shape = .reduce, .lane = .i32x4, .family = .all_true },
+    .{ .op = 0xA4, .imm = .none, .shape = .reduce, .lane = .i32x4, .family = .bitmask },
+    .{ .op = 0xAB, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .shl },
+    .{ .op = 0xAC, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .shr_s },
+    .{ .op = 0xAD, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .shr_u },
+    .{ .op = 0xAE, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .add },
+    .{ .op = 0xB1, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .sub },
+    .{ .op = 0xB5, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .mul },
+    .{ .op = 0xB6, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .min, .sign = .signed },
+    .{ .op = 0xB7, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .min, .sign = .unsigned },
+    .{ .op = 0xB8, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .max, .sign = .signed },
+    .{ .op = 0xB9, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .max, .sign = .unsigned },
+    .{ .op = 0xBA, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .dot_i16x8_s },
+
+    // ---- extmul（widening 乗算）i32x4 = i16x8 × i16x8 ----
+    .{ .op = 0xBC, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .extmul_low_s },
+    .{ .op = 0xBD, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .extmul_high_s },
+    .{ .op = 0xBE, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .extmul_low_u },
+    .{ .op = 0xBF, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .extmul_high_u },
+
+    // ---- i64x2 ----
+    .{ .op = 0xC0, .imm = .none, .shape = .unary, .lane = .i64x2, .family = .abs },
+    .{ .op = 0xC1, .imm = .none, .shape = .unary, .lane = .i64x2, .family = .neg },
+    .{ .op = 0xC3, .imm = .none, .shape = .reduce, .lane = .i64x2, .family = .all_true },
+    .{ .op = 0xC4, .imm = .none, .shape = .reduce, .lane = .i64x2, .family = .bitmask },
+    .{ .op = 0xCB, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .shl },
+    .{ .op = 0xCC, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .shr_s },
+    .{ .op = 0xCD, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .shr_u },
+    .{ .op = 0xCE, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .add },
+    .{ .op = 0xD1, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .sub },
+    .{ .op = 0xD5, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .mul },
+    .{ .op = 0xD6, .imm = .none, .shape = .cmp, .lane = .i64x2, .family = .eq },
+    .{ .op = 0xD7, .imm = .none, .shape = .cmp, .lane = .i64x2, .family = .ne },
+    .{ .op = 0xD8, .imm = .none, .shape = .cmp, .lane = .i64x2, .family = .lt, .sign = .signed },
+    .{ .op = 0xD9, .imm = .none, .shape = .cmp, .lane = .i64x2, .family = .gt, .sign = .signed },
+    .{ .op = 0xDA, .imm = .none, .shape = .cmp, .lane = .i64x2, .family = .le, .sign = .signed },
+    .{ .op = 0xDB, .imm = .none, .shape = .cmp, .lane = .i64x2, .family = .ge, .sign = .signed },
+
+    // ---- extmul（widening 乗算）i64x2 = i32x4 × i32x4 ----
+    .{ .op = 0xDC, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .extmul_low_s },
+    .{ .op = 0xDD, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .extmul_high_s },
+    .{ .op = 0xDE, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .extmul_low_u },
+    .{ .op = 0xDF, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .extmul_high_u },
+
+    // ---- f32x4 ----
+    .{ .op = 0x67, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .ceil },
+    .{ .op = 0x68, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .floor },
+    .{ .op = 0x69, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .trunc },
+    .{ .op = 0x6A, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .nearest },
+    .{ .op = 0xE0, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .abs },
+    .{ .op = 0xE1, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .neg },
+    .{ .op = 0xE3, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .sqrt },
+    .{ .op = 0xE4, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .add },
+    .{ .op = 0xE5, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .sub },
+    .{ .op = 0xE6, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .mul },
+    .{ .op = 0xE7, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .div },
+    .{ .op = 0xE8, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .min },
+    .{ .op = 0xE9, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .max },
+    .{ .op = 0xEA, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .pmin },
+    .{ .op = 0xEB, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .pmax },
+
+    // ---- f64x2 ----
+    .{ .op = 0x74, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .ceil },
+    .{ .op = 0x75, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .floor },
+    .{ .op = 0x7A, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .trunc },
+    .{ .op = 0x94, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .nearest },
+    .{ .op = 0xEC, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .abs },
+    .{ .op = 0xED, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .neg },
+    .{ .op = 0xEF, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .sqrt },
+    .{ .op = 0xF0, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .add },
+    .{ .op = 0xF1, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .sub },
+    .{ .op = 0xF2, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .mul },
+    .{ .op = 0xF3, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .div },
+    .{ .op = 0xF4, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .min },
+    .{ .op = 0xF5, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .max },
+    .{ .op = 0xF6, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .pmin },
+    .{ .op = 0xF7, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .pmax },
 };
 
 /// サブオペコードから表エントリを引く（comptime で [256]?usize の索引表を展開）。
@@ -1002,8 +1268,8 @@ test "decode i8x16.shuffle reads 16-byte mask" {
 }
 
 test "decode rejects unimplemented 0xFD subopcode" {
-    // 0xFD 0x23（i8x16.eq）は有効な SIMD 命令だが、まだ表にない。UnsupportedOpcode。
-    const code = [_]u8{ 0xFD, 0x23, 0x0B };
+    // 0xFD 0x00（v128.load）は有効な SIMD 命令だが、load 族は未実装。UnsupportedOpcode。
+    const code = [_]u8{ 0xFD, 0x00, 0x0B };
     try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
 }
 

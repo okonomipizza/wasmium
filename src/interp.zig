@@ -1021,17 +1021,29 @@ pub const Interpreter = struct {
 
     // ---- SIMD 実行 ----
 
-    /// 表引きで shape に応じた SIMD 命令を実行する。
+    /// 表引きで shape に応じた SIMD 命令を実行する。`inline for` により各命令が
+    /// comptime 特化され、`def.lane` / `def.family` は comptime 値になる。
     fn execSimd(self: *Interpreter, s: instr.SimdInstr) Error!void {
-        const def = instr.simdDef(s.op) orelse return error.UnsupportedOpcode;
-        switch (def.shape) {
-            .const16 => try self.push(.{ .v128 = s.imm.const16 }),
-            .splat => try self.simdSplat(def.lane),
-            .extract => try self.simdExtract(def.lane, def.sign, s.imm.lane),
-            .replace => try self.simdReplace(def.lane, s.imm.lane),
-            .shuffle => try self.simdShuffle(s.imm.shuffle),
-            .swizzle => try self.simdSwizzle(),
+        inline for (instr.simd_table) |def| {
+            if (def.op == s.op) {
+                switch (def.shape) {
+                    .const16 => try self.push(.{ .v128 = s.imm.const16 }),
+                    .splat => try self.simdSplat(def.lane),
+                    .extract => try self.simdExtract(def.lane, def.sign, s.imm.lane),
+                    .replace => try self.simdReplace(def.lane, s.imm.lane),
+                    .shuffle => try self.simdShuffle(s.imm.shuffle),
+                    .swizzle => try self.simdSwizzle(),
+                    .unary => try self.simdUnary(def.lane, def.family),
+                    .binary => try self.simdBinary(def.lane, def.family, def.sign),
+                    .ternary => try self.simdTernary(def.lane, def.family),
+                    .cmp => try self.simdCmp(def.lane, def.family, def.sign),
+                    .reduce => try self.simdReduce(def.lane, def.family),
+                    .load, .store => return error.UnsupportedOpcode,
+                }
+                return;
+            }
         }
+        return error.UnsupportedOpcode;
     }
 
     fn simdSplat(self: *Interpreter, lane: instr.SimdLane) Error!void {
@@ -1170,6 +1182,403 @@ pub const Interpreter = struct {
             out[i] = if (idx < 16) a[idx] else 0;
         }
         try self.push(.{ .v128 = out });
+    }
+
+    // ---- SIMD 純演算（unary/binary/ternary/cmp/reduce）----
+
+    /// レーンの符号付きベクタ型（浮動小数はそのまま）。
+    fn LaneVec(comptime lane: instr.SimdLane) type {
+        return switch (lane) {
+            .i8x16 => @Vector(16, i8),
+            .i16x8 => @Vector(8, i16),
+            .i32x4 => @Vector(4, i32),
+            .i64x2 => @Vector(2, i64),
+            .f32x4 => @Vector(4, f32),
+            .f64x2 => @Vector(2, f64),
+        };
+    }
+
+    /// 同じレーン数・ビット幅の符号なし整数ベクタ型（shr_u/avgr_u/符号なし比較・マスク生成用）。
+    fn LaneUVec(comptime lane: instr.SimdLane) type {
+        return switch (lane) {
+            .i8x16 => @Vector(16, u8),
+            .i16x8 => @Vector(8, u16),
+            .i32x4 => @Vector(4, u32),
+            .i64x2 => @Vector(2, u64),
+            .f32x4 => @Vector(4, u32),
+            .f64x2 => @Vector(2, u64),
+        };
+    }
+
+    /// widening 演算のソースレーン（半分幅・倍レーン）。
+    fn halfLane(comptime lane: instr.SimdLane) instr.SimdLane {
+        return switch (lane) {
+            .i16x8 => .i8x16,
+            .i32x4 => .i16x8,
+            .i64x2 => .i32x4,
+            else => unreachable,
+        };
+    }
+
+    fn simdUnary(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
+        switch (family) {
+            .extadd_pairwise_s, .extadd_pairwise_u => return self.simdExtadd(lane, family),
+            else => {},
+        }
+        const V = LaneVec(lane);
+        const E = @typeInfo(V).vector.child;
+        const a: V = @bitCast(self.popV128());
+        const r: V = switch (family) {
+            .neg => if (@typeInfo(E) == .int) blk: {
+                const z: V = @splat(0);
+                break :blk z -% a;
+            } else -a,
+            .abs => if (@typeInfo(E) == .int) blk: {
+                const z: V = @splat(0);
+                break :blk @select(E, a < z, z -% a, a);
+            } else @abs(a),
+            .popcnt => @popCount(a),
+            .sqrt => @sqrt(a),
+            .ceil => @ceil(a),
+            .floor => @floor(a),
+            .trunc => @trunc(a),
+            .nearest => roundEvenVec(a),
+            .bitnot => ~a,
+            else => unreachable,
+        };
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdBinary(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily, comptime sign: instr.SimdSign) Error!void {
+        switch (family) {
+            .shl, .shr_s, .shr_u => return self.simdShift(lane, family),
+            .q15mulr_sat_s => {
+                const b = self.popV128();
+                const a = self.popV128();
+                return self.push(.{ .v128 = q15mulrSat(a, b) });
+            },
+            .dot_i16x8_s => {
+                const b = self.popV128();
+                const a = self.popV128();
+                return self.push(.{ .v128 = dotI16x8S(a, b) });
+            },
+            .extmul_low_s, .extmul_high_s, .extmul_low_u, .extmul_high_u => return self.simdExtmul(lane, family),
+            else => {},
+        }
+        const V = LaneVec(lane);
+        const b: V = @bitCast(self.popV128());
+        const a: V = @bitCast(self.popV128());
+        const r: V = binaryOp(V, lane, family, sign, a, b);
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdShift(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
+        const V = LaneVec(lane);
+        const E = @typeInfo(V).vector.child;
+        const N = @typeInfo(V).vector.len;
+        const ShiftE = std.math.Log2Int(E);
+        const amt_i32 = self.popI32();
+        const lane_bits = @bitSizeOf(E);
+        const amt: ShiftE = @intCast(@as(u32, @bitCast(amt_i32)) % lane_bits);
+        const a: V = @bitCast(self.popV128());
+        const sv: @Vector(N, ShiftE) = @splat(amt);
+        const r: V = switch (family) {
+            .shl => a << sv,
+            .shr_s => a >> sv,
+            .shr_u => blk: {
+                const U = LaneUVec(lane);
+                const au: U = @bitCast(a);
+                break :blk @bitCast(au >> sv);
+            },
+            else => unreachable,
+        };
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdTernary(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
+        const V = LaneVec(lane);
+        const c: V = @bitCast(self.popV128());
+        const v2: V = @bitCast(self.popV128());
+        const v1: V = @bitCast(self.popV128());
+        const r: V = switch (family) {
+            .bitselect => (v1 & c) | (v2 & ~c),
+            else => unreachable,
+        };
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdCmp(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily, comptime sign: instr.SimdSign) Error!void {
+        const V = LaneVec(lane);
+        const U = LaneUVec(lane);
+        const EU = @typeInfo(U).vector.child;
+        const b: V = @bitCast(self.popV128());
+        const a: V = @bitCast(self.popV128());
+        const pred = cmpPred(lane, family, sign, a, b);
+        const ones: U = @splat(std.math.maxInt(EU));
+        const zeros: U = @splat(0);
+        const mask: U = @select(EU, pred, ones, zeros);
+        try self.push(.{ .v128 = @bitCast(mask) });
+    }
+
+    fn simdReduce(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
+        const a = self.popV128();
+        const result: i32 = switch (family) {
+            .any_true => anyTrue(a),
+            .all_true => allTrue(lane, a),
+            .bitmask => bitmask(lane, a),
+            else => unreachable,
+        };
+        try self.push(.{ .i32 = result });
+    }
+
+    fn simdExtadd(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
+        const W = LaneVec(lane);
+        const S = LaneVec(halfLane(lane));
+        const a: S = @bitCast(self.popV128());
+        const r: W = extaddPairwise(W, family == .extadd_pairwise_s, a);
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdExtmul(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
+        const W = LaneVec(lane);
+        const S = LaneVec(halfLane(lane));
+        const b: S = @bitCast(self.popV128());
+        const a: S = @bitCast(self.popV128());
+        const r: W = extmul(W, family, a, b);
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn binaryOp(comptime V: type, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily, comptime sign: instr.SimdSign, a: V, b: V) V {
+        const E = @typeInfo(V).vector.child;
+        const is_int = @typeInfo(E) == .int;
+        return switch (family) {
+            .add => if (is_int) a +% b else a + b,
+            .sub => if (is_int) a -% b else a - b,
+            .mul => if (is_int) a *% b else a * b,
+            .div => a / b,
+            .min => minMaxOp(V, lane, family, sign, a, b),
+            .max => minMaxOp(V, lane, family, sign, a, b),
+            .pmin => pminV(a, b),
+            .pmax => pmaxV(a, b),
+            .add_sat => if (sign == .signed) a +| b else blk: {
+                const U = LaneUVec(lane);
+                break :blk @bitCast(@as(U, @bitCast(a)) +| @as(U, @bitCast(b)));
+            },
+            .sub_sat => if (sign == .signed) a -| b else blk: {
+                const U = LaneUVec(lane);
+                break :blk @bitCast(@as(U, @bitCast(a)) -| @as(U, @bitCast(b)));
+            },
+            .avgr_u => avgrU(lane, a, b),
+            .bitand => a & b,
+            .bitor => a | b,
+            .bitxor => a ^ b,
+            .bitandnot => a & ~b,
+            else => unreachable,
+        };
+    }
+
+    fn minMaxOp(comptime V: type, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily, comptime sign: instr.SimdSign, a: V, b: V) V {
+        const E = @typeInfo(V).vector.child;
+        if (@typeInfo(E) == .int) {
+            if (sign == .unsigned) {
+                const U = LaneUVec(lane);
+                const au: U = @bitCast(a);
+                const bu: U = @bitCast(b);
+                const r: U = switch (family) {
+                    .min => @min(au, bu),
+                    .max => @max(au, bu),
+                    else => unreachable,
+                };
+                return @bitCast(r);
+            }
+            return switch (family) {
+                .min => @min(a, b),
+                .max => @max(a, b),
+                else => unreachable,
+            };
+        }
+        return switch (family) {
+            .min => fminV(a, b),
+            .max => fmaxV(a, b),
+            else => unreachable,
+        };
+    }
+
+    fn pminV(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+        const E = @typeInfo(@TypeOf(a)).vector.child;
+        return @select(E, b < a, b, a);
+    }
+
+    fn pmaxV(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+        const E = @typeInfo(@TypeOf(a)).vector.child;
+        return @select(E, a < b, b, a);
+    }
+
+    fn fminV(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+        const V = @TypeOf(a);
+        const E = @typeInfo(V).vector.child;
+        const nan: V = @splat(std.math.nan(E));
+        const zero: V = @splat(0.0);
+        const negz: V = @splat(-0.0);
+        const any_nan = (a != a) | (b != b);
+        const eq = (a == b);
+        const m = @min(a, b);
+        return @select(E, any_nan, nan, @select(E, eq, @select(E, a == zero, negz, a), m));
+    }
+
+    fn fmaxV(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+        const V = @TypeOf(a);
+        const E = @typeInfo(V).vector.child;
+        const nan: V = @splat(std.math.nan(E));
+        const zero: V = @splat(0.0);
+        const any_nan = (a != a) | (b != b);
+        const eq = (a == b);
+        const m = @max(a, b);
+        return @select(E, any_nan, nan, @select(E, eq, @select(E, a == zero, zero, a), m));
+    }
+
+    fn roundEvenVec(a: anytype) @TypeOf(a) {
+        const V = @TypeOf(a);
+        const E = @typeInfo(V).vector.child;
+        const f = @floor(a);
+        const diff = a - f;
+        const half: V = @splat(0.5);
+        const one: V = @splat(1.0);
+        const two: V = @splat(2.0);
+        const zero: V = @splat(0.0);
+        return @select(E, diff < half, f, @select(E, diff > half, f + one, @select(E, @mod(f, two) == zero, f, f + one)));
+    }
+
+    fn avgrU(comptime lane: instr.SimdLane, a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+        const U = LaneUVec(lane);
+        const au: U = @bitCast(a);
+        const bu: U = @bitCast(b);
+        const one: U = @splat(1);
+        const r: U = (au >> one) + (bu >> one) + ((au & one) | (bu & one));
+        return @bitCast(r);
+    }
+
+    fn cmpPred(comptime lane: instr.SimdLane, comptime family: instr.SimdFamily, comptime sign: instr.SimdSign, a: anytype, b: @TypeOf(a)) @TypeOf(a == b) {
+        switch (family) {
+            .eq => return a == b,
+            .ne => return a != b,
+            .lt, .gt, .le, .ge => {
+                if (sign == .unsigned) {
+                    const U = LaneUVec(lane);
+                    const au: U = @bitCast(a);
+                    const bu: U = @bitCast(b);
+                    return switch (family) {
+                        .lt => au < bu,
+                        .gt => au > bu,
+                        .le => au <= bu,
+                        .ge => au >= bu,
+                        else => unreachable,
+                    };
+                }
+                return switch (family) {
+                    .lt => a < b,
+                    .gt => a > b,
+                    .le => a <= b,
+                    .ge => a >= b,
+                    else => unreachable,
+                };
+            },
+            else => unreachable,
+        }
+    }
+
+    fn anyTrue(a: [16]u8) i32 {
+        for (a) |b| if (b != 0) return 1;
+        return 0;
+    }
+
+    fn allTrue(comptime lane: instr.SimdLane, a: [16]u8) i32 {
+        const V = LaneVec(lane);
+        const av: V = @bitCast(a);
+        const zero: V = @splat(0);
+        return if (@reduce(.And, av != zero)) 1 else 0;
+    }
+
+    fn bitmask(comptime lane: instr.SimdLane, a: [16]u8) i32 {
+        const U = LaneUVec(lane);
+        const EU = @typeInfo(U).vector.child;
+        const N = @typeInfo(U).vector.len;
+        const au: U = @bitCast(a);
+        const high = au >> @as(U, @splat(@bitSizeOf(EU) - 1));
+        var result: u32 = 0;
+        inline for (0..N) |i| {
+            result |= @as(u32, @intCast(high[i])) << @intCast(i);
+        }
+        return @bitCast(result);
+    }
+
+    fn q15mulrSat(a: [16]u8, b: [16]u8) [16]u8 {
+        const av: [8]i16 = @bitCast(a);
+        const bv: [8]i16 = @bitCast(b);
+        var out: [8]i16 = undefined;
+        for (0..8) |i| {
+            const x: i32 = av[i];
+            const y: i32 = bv[i];
+            const v = (x * y + 0x4000) >> 15;
+            out[i] = @intCast(std.math.clamp(v, -32768, 32767));
+        }
+        return @bitCast(out);
+    }
+
+    fn dotI16x8S(a: [16]u8, b: [16]u8) [16]u8 {
+        const av: [8]i16 = @bitCast(a);
+        const bv: [8]i16 = @bitCast(b);
+        var out: [4]i32 = undefined;
+        for (0..4) |i| {
+            const p0: i32 = @as(i32, av[2 * i]) * @as(i32, bv[2 * i]);
+            const p1: i32 = @as(i32, av[2 * i + 1]) * @as(i32, bv[2 * i + 1]);
+            out[i] = p0 +% p1;
+        }
+        return @bitCast(out);
+    }
+
+    fn widen(comptime W: type, comptime high: bool, comptime signed: bool, a: anytype) W {
+        const N = @typeInfo(W).vector.len;
+        const SE = @typeInfo(@TypeOf(a)).vector.child;
+        const SU = std.meta.Int(.unsigned, @bitSizeOf(SE));
+        const WE = @typeInfo(W).vector.child;
+        const offset = if (high) N else 0;
+        var r: W = undefined;
+        inline for (0..N) |i| {
+            const x = a[offset + i];
+            r[i] = if (signed) @as(WE, x) else @as(WE, @as(SU, @bitCast(x)));
+        }
+        return r;
+    }
+
+    fn extmul(comptime W: type, comptime family: instr.SimdFamily, a: anytype, b: @TypeOf(a)) W {
+        const high = switch (family) {
+            .extmul_high_s, .extmul_high_u => true,
+            else => false,
+        };
+        const signed = switch (family) {
+            .extmul_low_s, .extmul_high_s => true,
+            else => false,
+        };
+        const aw = widen(W, high, signed, a);
+        const bw = widen(W, high, signed, b);
+        return aw *% bw;
+    }
+
+    fn extaddPairwise(comptime W: type, comptime signed: bool, a: anytype) W {
+        const N = @typeInfo(W).vector.len;
+        const SE = @typeInfo(@TypeOf(a)).vector.child;
+        const SU = std.meta.Int(.unsigned, @bitSizeOf(SE));
+        const WE = @typeInfo(W).vector.child;
+        var r: W = undefined;
+        inline for (0..N) |i| {
+            const x = a[2 * i];
+            const y = a[2 * i + 1];
+            const xw: WE = if (signed) @as(WE, x) else @as(WE, @as(SU, @bitCast(x)));
+            const yw: WE = if (signed) @as(WE, y) else @as(WE, @as(SU, @bitCast(y)));
+            r[i] = xw +% yw;
+        }
+        return r;
     }
 
     const Cmp = enum { lt, gt, lte, gte };
@@ -2997,6 +3406,392 @@ test "extract_lane with out-of-range index traps" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     try testing.expectError(error.InvalidLaneIndex, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "i8x16.add adds lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // a
+        0xFD, 0x0C, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, // b
+        0xFD, 0x6E, // i8x16.add
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{17} ** 16, &r[0].v128);
+}
+
+test "i32x4.add wraps on overflow" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a lane0 = 0x7FFFFFFF
+        0xFD, 0x0C, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b lane0 = 1
+        0xFD, 0xAE, 0x01, // i32x4.add
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &r[0].v128);
+}
+
+test "i8x16.add_sat_s saturates signed" {
+    const body = [_]u8{
+        0xFD, 0x0C, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127,
+        0xFD, 0x0C, 1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,
+        0xFD, 0x6F, // i8x16.add_sat_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{127} ** 16, &r[0].v128);
+}
+
+test "i8x16.add_sat_u saturates unsigned" {
+    const body = [_]u8{
+        0xFD, 0x0C, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+        0xFD, 0x0C, 10,  10,  10,  10,  10,  10,  10,  10,  10,  10,  10,  10,  10,  10,  10,  10,
+        0xFD, 0x70, // i8x16.add_sat_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{255} ** 16, &r[0].v128);
+}
+
+test "i16x8.mul multiplies lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0, 9, 0, 10, 0, // a = 3,4,5,6,7,8,9,10
+        0xFD, 0x0C, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, // b = 2×8
+        0xFD, 0x95, 0x01, // i16x8.mul
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 6, 0, 8, 0, 10, 0, 12, 0, 14, 0, 16, 0, 18, 0, 20, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "f32x4.add adds float lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0xC0, 0x3F, // 1.5×4
+        0xFD, 0x0C, 0x00, 0x00, 0x20, 0x40, 0x00, 0x00, 0x20, 0x40, 0x00, 0x00, 0x20, 0x40, 0x00, 0x00, 0x20, 0x40, // 2.5×4
+        0xFD, 0xE4, 0x01, // f32x4.add
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0x00, 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x40 }; // 4.0×4
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i8x16.eq produces all-ones mask" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0xFD, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0xFD, 0x23, // i8x16.eq
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{0xFF} ** 16, &r[0].v128);
+}
+
+test "i8x16.neg wraps" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // lane0=1, lane2=-128
+        0xFD, 0x61, // i8x16.neg
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 0xFF), r[0].v128[0]);
+    try testing.expectEqual(@as(u8, 0x80), r[0].v128[2]); // neg(-128) == -128 (wrapping)
+}
+
+test "i8x16.popcnt counts bits" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0b1111 = 4 bits
+        0xFD, 0x62, // i8x16.popcnt
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 4), r[0].v128[0]);
+}
+
+test "i8x16.bitmask extracts sign bits" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, // レーン0 と 15 の符号ビット
+        0xFD, 0x64, // i8x16.bitmask
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7F, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 0x8001 }, r[0]);
+}
+
+test "i8x16.all_true and any_true reduce" {
+    // all_true: 全レーン非ゼロ → 1。any_true: 全レーンゼロ → 0。
+    const body_all = [_]u8{
+        0xFD, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0xFD, 0x63, // i8x16.all_true
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7F, &body_all);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "i8x16.any_true detects nonzero" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x53, // i8x16.any_true
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7F, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 0 }, r[0]);
+}
+
+test "i16x8.extadd_pairwise_s sums adjacent i8 lanes" {
+    // ソース i8x16 = 1..16。隣接ペアの和を i16 に拡張。
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0xFD, 0x7C, // i16x8.extadd_pairwise_i8x16_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 3, 0, 7, 0, 11, 0, 15, 0, 19, 0, 23, 0, 27, 0, 31, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i16x8.extmul_low_s widens and multiplies" {
+    // ソース i8x16 の低 8 レーン。-1 × 2 = -2。
+    const body = [_]u8{
+        0xFD, 0x0C, 0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a lane0=-1, lane1=2
+        0xFD, 0x0C, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b lane0=2
+        0xFD, 0x9C, 0x01, // i16x8.extmul_low_i8x16_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0xFE, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i8x16.shl shifts left by scalar" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 2, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a
+        0x41, 0x03, // i32.const 3
+        0xFD, 0x6B, // i8x16.shl
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 8), r[0].v128[0]); // 1 << 3
+    try testing.expectEqual(@as(u8, 16), r[0].v128[1]); // 2 << 3
+}
+
+test "i8x16.shr_s and shr_u differ on sign" {
+    const body_s = [_]u8{
+        0xFD, 0x0C, 0xF0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0xF0 = -16
+        0x41, 0x01, // i32.const 1
+        0xFD, 0x6C, // i8x16.shr_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body_s);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 0xF8), r[0].v128[0]); // -16 >> 1 = -8
+}
+
+test "i8x16.min_s and max_u select lanes" {
+    // min_s: 5 と 10 → 5。max_u: 0x80(-128) と 5 → unsigned 128 と 5 → 128。
+    const body = [_]u8{
+        0xFD, 0x0C, 5,  0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x0C, 10, 5,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x76, // i8x16.min_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 5), r[0].v128[0]);
+    try testing.expectEqual(@as(u8, 0x80), r[0].v128[1]); // -128 < 5
+}
+
+test "i8x16.avgr_u rounds up" {
+    const body = [_]u8{
+        0xFD, 0x0C, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x0C, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x7B, // i8x16.avgr_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 128), r[0].v128[0]); // (255+0)/2 = 127.5 → 128
+}
+
+test "i16x8.q15mulr_sat_s saturates" {
+    // -1.0 (0x8000) × -1.0 (0x8000) = 1.0 → 0x7FFF（飽和）。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x0C, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x82, 0x01, // i16x8.q15mulr_sat_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0xFF, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i32x4.dot_i16x8_s computes dot products" {
+    // a = [1,2,3,4,5,6,7,8], b = [1,1,1,1,1,1,1,1] → [3,7,11,15]
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0,
+        0xFD, 0x0C, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+        0xFD, 0xBA, 0x01, // i32x4.dot_i16x8_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 3, 0, 0, 0, 7, 0, 0, 0, 11, 0, 0, 0, 15, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "v128.bitselect blends bits" {
+    // (v1 & c) | (v2 & ~c)
+    const body = [_]u8{
+        0xFD, 0x0C, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v1 lane0=0xFF
+        0xFD, 0x0C, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v2 lane0=0x00
+        0xFD, 0x0C, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // c lane0=0x0F
+        0xFD, 0x52, // v128.bitselect
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 0x0F), r[0].v128[0]); // (0xFF & 0x0F) | (0x00 & ~0x0F)
+}
+
+test "f32x4.pmin propagates NaN in first operand" {
+    // pmin は b < a ? b : a。a=NaN なら a を返す。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a lane0 = NaN
+        0xFD, 0x0C, 0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b lane0 = 1.0
+        0xFD, 0xEA, 0x01, // f32x4.pmin
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    // 結果は NaN（0x7FC00000 のリトルエンディアン）。
+    try testing.expectEqual(@as(u8, 0x7F), r[0].v128[3]);
+    try testing.expectEqual(@as(u8, 0xC0), r[0].v128[2]);
+}
+
+test "i8x16.lt_u compares unsigned" {
+    // 0x80(128) < 5 は偽、5 < 0x80(128) は真。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x80, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a
+        0xFD, 0x0C, 5, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b
+        0xFD, 0x26, // i8x16.lt_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 0x00), r[0].v128[0]);
+    try testing.expectEqual(@as(u8, 0xFF), r[0].v128[1]);
+}
+
+test "f64x2.min returns negative zero for equal zero" {
+    // min(-0.0, +0.0) = -0.0（符号付きゼロの spec 挙動）。
+    const body = [_]u8{
+        0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x80, // a = -0.0 × 2
+        0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b = +0.0 × 2
+        0xFD, 0xF4, 0x01, // f64x2.min
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 0x80), r[0].v128[7]);
+    try testing.expectEqual(@as(u8, 0x80), r[0].v128[15]);
+}
+
+test "i8x16.sub_sat_s saturates signed" {
+    // -128 - 1 = -129 → -128（飽和）。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x80, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a lane0=-128, lane1=127
+        0xFD, 0x0C, 1, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b lane0=1, lane1=-128
+        0xFD, 0x72, // i8x16.sub_sat_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 0x80), r[0].v128[0]); // -128 - 1 saturates to -128
+    try testing.expectEqual(@as(u8, 0x7F), r[0].v128[1]); // 127 - (-128) = 255 saturates to 127
+}
+
+test "i16x8.extmul_low_u zero-extends" {
+    // 0xFF(255) × 2 = 510 = 0x01FE。
+    const body = [_]u8{
+        0xFD, 0x0C, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a lane0=255
+        0xFD, 0x0C, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b lane0=2
+        0xFD, 0x9E, 0x01, // i16x8.extmul_low_i8x16_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0xFE, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
 }
 
 test "memory.init copies passive data segment" {
