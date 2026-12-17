@@ -16,6 +16,9 @@ const FuncAddr = store.FuncAddr;
 const FunctionBody = module.FunctionBody;
 const FuncType = module.FuncType;
 const ValType = value.ValType;
+const HeapType = value.HeapType;
+
+const UnpackMode = enum { none, signed, unsigned };
 
 pub const Error = error{
     Unreachable,
@@ -60,6 +63,18 @@ pub const Error = error{
     /// ホスト関数がプロセス終了を要求した（WASI の proc_exit 等）。
     /// 終了コードはホスト環境（WASI では WasiCtx.exit_code）に保存される。
     ProcExit,
+    /// GC の型キャスト（ref.cast 等）が失敗した。
+    CastFailure,
+    /// GC 命令のオペランド型が期待と一致しない。
+    TypeMismatch,
+    /// イミュータブルな struct/array フィールドへの代入。
+    ImmutableField,
+    /// struct 参照アドレスが Store の struct ヒープ範囲外。
+    InvalidStructReference,
+    /// array 参照アドレスが Store の array ヒープ範囲外。
+    InvalidArrayReference,
+    /// array の添字または範囲が境界外。
+    OutOfBoundsArrayAccess,
 } || std.mem.Allocator.Error || instr.Error;
 
 /// ホスト関数に渡す呼び出しコンテキスト。
@@ -233,11 +248,11 @@ pub const Interpreter = struct {
                     }
                 },
                 .br => |l| {
-                    if (self.doBranch(l)) return;
+                    if (try self.doBranch(l)) return;
                 },
                 .br_if => |l| {
                     if (self.stack.pop().?.i32 != 0) {
-                        if (self.doBranch(l)) return;
+                        if (try self.doBranch(l)) return;
                     }
                 },
                 .br_table => |bt| {
@@ -246,7 +261,7 @@ pub const Interpreter = struct {
                         bt.labels[@intCast(i)]
                     else
                         bt.default;
-                    if (self.doBranch(l)) return;
+                    if (try self.doBranch(l)) return;
                 },
                 .return_ => {
                     // 現在の関数の暗黙 func ブロック（frame.control_base）への分岐。
@@ -254,7 +269,7 @@ pub const Interpreter = struct {
                     // コントロールスタックの底（0）ではない点に注意。
                     const frame = &self.frames.items[self.frames.items.len - 1];
                     const depth = self.controls.items.len - 1 - frame.control_base;
-                    if (self.doBranch(@intCast(depth))) return;
+                    if (try self.doBranch(@intCast(depth))) return;
                 },
                 .call => |func_idx| {
                     const funcs = self.frames.items[self.frames.items.len - 1].inst.funcs;
@@ -274,7 +289,7 @@ pub const Interpreter = struct {
                     const table = self.store.table(frame.inst.tables[ci.table_idx]);
                     const elements = switch (table.elements) {
                         .funcs => |es| es,
-                        .externs => return error.IndirectCallTypeMismatch,
+                        .externs, .values => return error.IndirectCallTypeMismatch,
                     };
 
                     // 要素インデックスを pop（引数の上に積まれている）。
@@ -306,7 +321,7 @@ pub const Interpreter = struct {
                     const table = self.store.table(frame.inst.tables[ci.table_idx]);
                     const elements = switch (table.elements) {
                         .funcs => |es| es,
-                        .externs => return error.IndirectCallTypeMismatch,
+                        .externs, .values => return error.IndirectCallTypeMismatch,
                     };
 
                     const idx: u64 = self.popAddr(table.type.limits.addr_type);
@@ -368,12 +383,7 @@ pub const Interpreter = struct {
                 },
                 .ref_is_null => {
                     const v = self.stack.pop().?;
-                    const is_null = switch (v) {
-                        .funcref => |fa| fa == null,
-                        .externref => |p| p == null,
-                        else => unreachable,
-                    };
-                    try self.push(.{ .i32 = if (is_null) 1 else 0 });
+                    try self.push(.{ .i32 = if (isNullRef(v)) 1 else 0 });
                 },
                 .ref_func => |fi| {
                     const inst = self.frames.items[self.frames.items.len - 1].inst;
@@ -393,7 +403,7 @@ pub const Interpreter = struct {
                 .br_on_null => |l| {
                     const v = self.stack.pop().?;
                     if (isNullRef(v)) {
-                        if (self.doBranch(l)) return;
+                        if (try self.doBranch(l)) return;
                     } else {
                         try self.push(v);
                     }
@@ -402,8 +412,57 @@ pub const Interpreter = struct {
                     const v = self.stack.pop().?;
                     if (!isNullRef(v)) {
                         try self.push(v);
-                        if (self.doBranch(l)) return;
+                        if (try self.doBranch(l)) return;
                     }
+                },
+
+                // GC（0xFB プリフィックス）
+                .struct_new => |ti| try self.gcStructNew(ti),
+                .struct_new_default => |ti| try self.gcStructNewDefault(ti),
+                .struct_get => |sf| try self.gcStructGet(sf, .none),
+                .struct_get_s => |sf| try self.gcStructGet(sf, .signed),
+                .struct_get_u => |sf| try self.gcStructGet(sf, .unsigned),
+                .struct_set => |sf| try self.gcStructSet(sf),
+                .array_new => |ti| try self.gcArrayNew(ti),
+                .array_new_default => |ti| try self.gcArrayNewDefault(ti),
+                .array_new_fixed => |af| try self.gcArrayNewFixed(af),
+                .array_get => |ti| try self.gcArrayGet(ti, .none),
+                .array_get_s => |ti| try self.gcArrayGet(ti, .signed),
+                .array_get_u => |ti| try self.gcArrayGet(ti, .unsigned),
+                .array_set => |ti| try self.gcArraySet(ti),
+                .array_len => try self.gcArrayLen(),
+                .array_fill => |ti| try self.gcArrayFill(ti),
+                .array_copy => |ac| try self.gcArrayCopy(ac),
+                .ref_test => |ht| try self.gcRefTest(ht, false),
+                .ref_test_null => |ht| try self.gcRefTest(ht, true),
+                .ref_cast => |ht| try self.gcRefCast(ht, false),
+                .ref_cast_null => |ht| try self.gcRefCast(ht, true),
+                .br_on_cast => |bc| if (try self.gcBrOnCast(bc, false)) return,
+                .br_on_cast_fail => |bc| if (try self.gcBrOnCast(bc, true)) return,
+                .any_convert_extern => try self.gcAnyConvertExtern(),
+                .extern_convert_any => try self.gcExternConvertAny(),
+                .ref_i31 => {
+                    const x = self.popI32();
+                    const masked: u31 = @truncate(@as(u32, @bitCast(x)));
+                    try self.push(.{ .i31 = masked });
+                },
+                .i31_get_s => {
+                    const v = self.stack.pop().?;
+                    const x = switch (v) {
+                        .i31 => |u| u,
+                        else => return error.TypeMismatch,
+                    };
+                    // 31 ビット値を符号拡張する。
+                    const sres: i32 = @as(i32, @bitCast(@as(u32, x) << 1)) >> 1;
+                    try self.push(.{ .i32 = sres });
+                },
+                .i31_get_u => {
+                    const v = self.stack.pop().?;
+                    const x = switch (v) {
+                        .i31 => |u| u,
+                        else => return error.TypeMismatch,
+                    };
+                    try self.push(.{ .i32 = @intCast(x) });
                 },
 
                 // table
@@ -416,6 +475,7 @@ pub const Interpreter = struct {
                     switch (table.elements) {
                         .funcs => |es| try self.push(.{ .funcref = es[@intCast(idx)] }),
                         .externs => |es| try self.push(.{ .externref = es[@intCast(idx)] }),
+                        .values => |es| try self.push(es[@intCast(idx)]),
                     }
                 },
                 .table_set => |ti| {
@@ -434,6 +494,7 @@ pub const Interpreter = struct {
                             .externref => |p| p,
                             else => null,
                         },
+                        .values => |es| es[@intCast(idx)] = v,
                     }
                 },
 
@@ -689,6 +750,7 @@ pub const Interpreter = struct {
                             };
                             @memset(es[s..][0..c], val);
                         },
+                        .values => |es| @memset(es[s..][0..c], v),
                     }
                 },
                 .table_init => |ti| {
@@ -719,7 +781,7 @@ pub const Interpreter = struct {
                                 es[dst_u + k] = inst.funcs[seg.funcs[src_u + k]];
                             }
                         },
-                        .externs => return error.ElemTypeMismatch,
+                        .externs, .values => return error.ElemTypeMismatch,
                     }
                 },
                 .elem_drop => |ei| {
@@ -748,11 +810,15 @@ pub const Interpreter = struct {
                     switch (dst_table.elements) {
                         .funcs => |de| switch (src_table.elements) {
                             .funcs => |se| @memmove(de[dst_u..][0..len_u], se[src_u..][0..len_u]),
-                            .externs => return error.ElemTypeMismatch,
+                            .externs, .values => return error.ElemTypeMismatch,
                         },
                         .externs => |de| switch (src_table.elements) {
                             .externs => |se| @memmove(de[dst_u..][0..len_u], se[src_u..][0..len_u]),
-                            .funcs => return error.ElemTypeMismatch,
+                            .funcs, .values => return error.ElemTypeMismatch,
+                        },
+                        .values => |de| switch (src_table.elements) {
+                            .values => |se| @memmove(de[dst_u..][0..len_u], se[src_u..][0..len_u]),
+                            .funcs, .externs => return error.ElemTypeMismatch,
                         },
                     }
                 },
@@ -1068,22 +1134,508 @@ pub const Interpreter = struct {
         return switch (v) {
             .funcref => |fa| fa == null,
             .externref => |p| p == null,
+            .struct_ref => |a| a == null,
+            .array_ref => |a| a == null,
             else => false,
         };
     }
 
     fn refEq(a: Value, b: Value) bool {
+        if (isNullRef(a) and isNullRef(b)) return true;
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
-            .funcref => |fa| switch (b) {
-                .funcref => |fb| fa == fb,
-                else => false,
-            },
-            .externref => |pa| switch (b) {
-                .externref => |pb| pa == pb,
-                else => false,
-            },
+            .funcref => |fa| fa == b.funcref,
+            .externref => |pa| pa == b.externref,
+            .struct_ref => |sa| sa == b.struct_ref,
+            .array_ref => |aa| aa == b.array_ref,
+            .i31 => |x| x == b.i31,
             else => false,
         };
+    }
+
+    // ---- GC ヘルパー ----
+
+    fn currentModule(self: *Interpreter) *const Module {
+        const frame = &self.frames.items[self.frames.items.len - 1];
+        return self.modules[frame.module_idx];
+    }
+
+    fn currentModuleIdx(self: *Interpreter) u32 {
+        return self.frames.items[self.frames.items.len - 1].module_idx;
+    }
+
+    fn structFieldsOf(mod: *const Module, type_idx: u32) Error![]const module.FieldType {
+        if (type_idx >= mod.types.len) return error.InvalidTypeIndex;
+        return switch (mod.types[type_idx].composite) {
+            .struct_ => |st| st.fields,
+            else => error.InvalidTypeIndex,
+        };
+    }
+
+    fn arrayFieldOf(mod: *const Module, type_idx: u32) Error!module.FieldType {
+        if (type_idx >= mod.types.len) return error.InvalidTypeIndex;
+        return switch (mod.types[type_idx].composite) {
+            .array => |arr| arr.field,
+            else => error.InvalidTypeIndex,
+        };
+    }
+
+    fn checkHeapType(mod: *const Module, ht: HeapType) Error!void {
+        switch (ht) {
+            .type_idx => |ti| if (ti >= mod.types.len) return error.InvalidTypeIndex,
+            else => {},
+        }
+    }
+
+    fn defaultValTypeValue(vt: ValType) Value {
+        return switch (vt) {
+            .i32 => .{ .i32 = 0 },
+            .i64 => .{ .i64 = 0 },
+            .f32 => .{ .f32 = 0 },
+            .f64 => .{ .f64 = 0 },
+            .v128 => .{ .v128 = [_]u8{0} ** 16 },
+            .ref => |rt| value.nullValueForHeapType(rt.heap_type),
+        };
+    }
+
+    fn defaultStorageValue(storage: module.StorageType) Value {
+        return switch (storage) {
+            .i8, .i16 => .{ .i32 = 0 },
+            .val => |vt| defaultValTypeValue(vt),
+        };
+    }
+
+    fn isDefaultableStorage(storage: module.StorageType) bool {
+        return switch (storage) {
+            .i8, .i16 => true,
+            .val => |vt| switch (vt) {
+                .ref => |rt| rt.nullable,
+                else => true,
+            },
+        };
+    }
+
+    fn checkValueForValType(self: *Interpreter, v: Value, vt: ValType, mod: *const Module) Error!void {
+        switch (vt) {
+            .i32 => if (v != .i32) return error.TypeMismatch,
+            .i64 => if (v != .i64) return error.TypeMismatch,
+            .f32 => if (v != .f32) return error.TypeMismatch,
+            .f64 => if (v != .f64) return error.TypeMismatch,
+            .v128 => if (v != .v128) return error.TypeMismatch,
+            .ref => |rt| {
+                if (!try self.valueMatches(v, rt.nullable, rt.heap_type, mod)) return error.TypeMismatch;
+            },
+        }
+    }
+
+    fn packStorageFor(self: *Interpreter, storage: module.StorageType, v: Value, mod: *const Module) Error!Value {
+        return switch (storage) {
+            .i8, .i16 => packStorage(storage, v),
+            .val => |vt| blk: {
+                try self.checkValueForValType(v, vt, mod);
+                break :blk v;
+            },
+        };
+    }
+
+    fn unpackStorageFor(self: *Interpreter, storage: module.StorageType, v: Value, mode: UnpackMode, mod: *const Module) Error!Value {
+        return switch (storage) {
+            .i8, .i16 => blk: {
+                if (v != .i32) return error.TypeMismatch;
+                break :blk try unpackStorage(storage, v, mode);
+            },
+            .val => |vt| blk: {
+                try self.checkValueForValType(v, vt, mod);
+                break :blk v;
+            },
+        };
+    }
+
+    /// struct 参照先の実体型が命令の型のサブタイプであることを確かめる。
+    /// 未検証モジュールでも、型を取り違えたフィールドアクセスで
+    /// 値タグの食い違い（panic）を起こさないための境界チェック。
+    fn ensureStructObjectType(self: *Interpreter, addr: store.StructAddr, expected_idx: u32, mod: *const Module) Error![]const module.FieldType {
+        if (addr >= self.store.structs.items.len) return error.InvalidStructReference;
+        const obj = self.store.structs.items[addr];
+        if (obj.module_idx >= self.modules.len) return error.InvalidStructReference;
+        const obj_mod = self.modules[obj.module_idx];
+        const obj_fields = try structFieldsOf(obj_mod, obj.type_idx);
+        _ = try structFieldsOf(mod, expected_idx);
+        if (!try module.heapTypeSubtypeAcross(self.alloc, obj_mod.types, .{ .type_idx = obj.type_idx }, mod.types, .{ .type_idx = expected_idx })) return error.TypeMismatch;
+        if (obj.fields.len != obj_fields.len) return error.InvalidStructReference;
+        return obj_fields;
+    }
+
+    fn ensureArrayObjectType(self: *Interpreter, addr: store.ArrayAddr, expected_idx: u32, mod: *const Module) Error!module.FieldType {
+        if (addr >= self.store.arrays.items.len) return error.InvalidArrayReference;
+        const obj = self.store.arrays.items[addr];
+        if (obj.module_idx >= self.modules.len) return error.InvalidArrayReference;
+        const obj_mod = self.modules[obj.module_idx];
+        const obj_field = try arrayFieldOf(obj_mod, obj.type_idx);
+        _ = try arrayFieldOf(mod, expected_idx);
+        if (!try module.heapTypeSubtypeAcross(self.alloc, obj_mod.types, .{ .type_idx = obj.type_idx }, mod.types, .{ .type_idx = expected_idx })) return error.TypeMismatch;
+        return obj_field;
+    }
+
+    fn packStorage(storage: module.StorageType, v: Value) Error!Value {
+        return switch (storage) {
+            .i8 => switch (v) {
+                .i32 => |x| .{ .i32 = @intCast(@as(u8, @truncate(@as(u32, @bitCast(x))))) },
+                else => error.TypeMismatch,
+            },
+            .i16 => switch (v) {
+                .i32 => |x| .{ .i32 = @intCast(@as(u16, @truncate(@as(u32, @bitCast(x))))) },
+                else => error.TypeMismatch,
+            },
+            .val => v,
+        };
+    }
+
+    fn unpackStorage(storage: module.StorageType, v: Value, mode: UnpackMode) Error!Value {
+        return switch (storage) {
+            .i8 => switch (mode) {
+                .none => v,
+                .signed => switch (v) {
+                    .i32 => |x| .{ .i32 = @as(i32, @as(i8, @bitCast(@as(u8, @truncate(@as(u32, @bitCast(x))))))) },
+                    else => error.TypeMismatch,
+                },
+                .unsigned => switch (v) {
+                    .i32 => |x| .{ .i32 = @intCast(@as(u8, @truncate(@as(u32, @bitCast(x))))) },
+                    else => error.TypeMismatch,
+                },
+            },
+            .i16 => switch (mode) {
+                .none => v,
+                .signed => switch (v) {
+                    .i32 => |x| .{ .i32 = @as(i32, @as(i16, @bitCast(@as(u16, @truncate(@as(u32, @bitCast(x))))))) },
+                    else => error.TypeMismatch,
+                },
+                .unsigned => switch (v) {
+                    .i32 => |x| .{ .i32 = @intCast(@as(u16, @truncate(@as(u32, @bitCast(x))))) },
+                    else => error.TypeMismatch,
+                },
+            },
+            .val => v,
+        };
+    }
+
+    fn structRefAddr(self: *Interpreter, v: Value) Error!store.StructAddr {
+        _ = self;
+        if (isNullRef(v)) return error.NullReference;
+        return switch (v) {
+            .struct_ref => |maybe| maybe orelse error.NullReference,
+            else => error.TypeMismatch,
+        };
+    }
+
+    fn arrayRefAddr(self: *Interpreter, v: Value) Error!store.ArrayAddr {
+        _ = self;
+        if (isNullRef(v)) return error.NullReference;
+        return switch (v) {
+            .array_ref => |maybe| maybe orelse error.NullReference,
+            else => error.TypeMismatch,
+        };
+    }
+
+    fn valueMatches(self: *Interpreter, v: Value, nullable: bool, heap: HeapType, mod: *const Module) Error!bool {
+        if (isNullRef(v)) return nullable;
+        return self.nonNullRefSubtype(v, heap, mod);
+    }
+
+    fn nonNullRefSubtype(self: *Interpreter, v: Value, heap: HeapType, mod: *const Module) Error!bool {
+        switch (v) {
+            .funcref => |maybe| {
+                const addr = maybe orelse return false;
+                return switch (heap) {
+                    .func => true,
+                    .type_idx => |ti| blk: {
+                        if (ti >= mod.types.len) return error.InvalidTypeIndex;
+                        const expected = mod.funcType(ti) orelse break :blk false;
+                        const func = self.store.func(addr);
+                        const callee_types: []const module.SubType = switch (func.code) {
+                            .wasm => |w| if (w.module < self.modules.len) self.modules[w.module].types else mod.types,
+                            .host => mod.types,
+                        };
+                        break :blk try module.funcTypeSubtypeAcross(self.alloc, callee_types, func.type, mod.types, expected);
+                    },
+                    else => false,
+                };
+            },
+            .externref => |p| {
+                _ = p;
+                return switch (heap) {
+                    .extern_, .any => true,
+                    else => false,
+                };
+            },
+            .i31 => return module.heapTypeSubtypeAcross(self.alloc, mod.types, .i31, mod.types, heap),
+            .struct_ref => |maybe| {
+                const addr = maybe orelse return false;
+                if (addr >= self.store.structs.items.len) return error.InvalidStructReference;
+                const obj = self.store.structs.items[addr];
+                if (obj.module_idx >= self.modules.len) return error.InvalidStructReference;
+                const obj_types = self.modules[obj.module_idx].types;
+                return module.heapTypeSubtypeAcross(self.alloc, obj_types, .{ .type_idx = obj.type_idx }, mod.types, heap);
+            },
+            .array_ref => |maybe| {
+                const addr = maybe orelse return false;
+                if (addr >= self.store.arrays.items.len) return error.InvalidArrayReference;
+                const obj = self.store.arrays.items[addr];
+                if (obj.module_idx >= self.modules.len) return error.InvalidArrayReference;
+                const obj_types = self.modules[obj.module_idx].types;
+                return module.heapTypeSubtypeAcross(self.alloc, obj_types, .{ .type_idx = obj.type_idx }, mod.types, heap);
+            },
+            else => return false,
+        }
+    }
+
+    fn gcStructNew(self: *Interpreter, type_idx: u32) Error!void {
+        const mod = self.currentModule();
+        const fields = try structFieldsOf(mod, type_idx);
+        const n = fields.len;
+        if (self.stack.items.len < n) return error.TypeMismatch;
+        const start = self.stack.items.len - n;
+        for (fields, 0..) |f, i| {
+            self.stack.items[start + i] = try self.packStorageFor(f.storage, self.stack.items[start + i], mod);
+        }
+        const addr = try self.store.allocateStruct(self.currentModuleIdx(), type_idx, self.stack.items[start..]);
+        self.stack.items.len = start;
+        try self.push(.{ .struct_ref = addr });
+    }
+
+    fn gcStructNewDefault(self: *Interpreter, type_idx: u32) Error!void {
+        const mod = self.currentModule();
+        const fields = try structFieldsOf(mod, type_idx);
+        for (fields) |f| {
+            if (!isDefaultableStorage(f.storage)) return error.TypeMismatch;
+        }
+        const vals = try self.alloc.alloc(Value, fields.len);
+        defer self.alloc.free(vals);
+        for (fields, 0..) |f, i| vals[i] = defaultStorageValue(f.storage);
+        const addr = try self.store.allocateStruct(self.currentModuleIdx(), type_idx, vals);
+        try self.push(.{ .struct_ref = addr });
+    }
+
+    fn gcStructGet(self: *Interpreter, sf: instr.StructField, mode: UnpackMode) Error!void {
+        const mod = self.currentModule();
+        const fields = try structFieldsOf(mod, sf.type_idx);
+        if (sf.field_idx >= fields.len) return error.InvalidTypeIndex;
+        const rv = self.stack.pop().?;
+        const addr = try self.structRefAddr(rv);
+        _ = try self.ensureStructObjectType(addr, sf.type_idx, mod);
+        const obj = self.store.structs.items[addr];
+        if (sf.field_idx >= obj.fields.len) return error.InvalidTypeIndex;
+        const raw = obj.fields[sf.field_idx];
+        try self.push(try self.unpackStorageFor(fields[sf.field_idx].storage, raw, mode, mod));
+    }
+
+    fn gcStructSet(self: *Interpreter, sf: instr.StructField) Error!void {
+        const mod = self.currentModule();
+        const fields = try structFieldsOf(mod, sf.type_idx);
+        if (sf.field_idx >= fields.len) return error.InvalidTypeIndex;
+        const val = self.stack.pop().?;
+        const rv = self.stack.pop().?;
+        const addr = try self.structRefAddr(rv);
+        const obj_fields = try self.ensureStructObjectType(addr, sf.type_idx, mod);
+        if (sf.field_idx >= obj_fields.len) return error.InvalidTypeIndex;
+        if (!obj_fields[sf.field_idx].mutable) return error.ImmutableField;
+        const packed_val = try self.packStorageFor(fields[sf.field_idx].storage, val, mod);
+        const obj = &self.store.structs.items[addr];
+        obj.fields[sf.field_idx] = packed_val;
+    }
+
+    fn gcArrayNew(self: *Interpreter, type_idx: u32) Error!void {
+        const mod = self.currentModule();
+        const field = try arrayFieldOf(mod, type_idx);
+        const len_i = self.popI32();
+        if (len_i < 0) return error.OutOfBoundsArrayAccess;
+        const len: usize = @intCast(len_i);
+        const init_val = self.stack.pop().?;
+        const packed_val = try self.packStorageFor(field.storage, init_val, mod);
+        const elems = try self.alloc.alloc(Value, len);
+        defer self.alloc.free(elems);
+        @memset(elems, packed_val);
+        const addr = try self.store.allocateArray(self.currentModuleIdx(), type_idx, elems);
+        try self.push(.{ .array_ref = addr });
+    }
+
+    fn gcArrayNewDefault(self: *Interpreter, type_idx: u32) Error!void {
+        const mod = self.currentModule();
+        const field = try arrayFieldOf(mod, type_idx);
+        if (!isDefaultableStorage(field.storage)) return error.TypeMismatch;
+        const len_i = self.popI32();
+        if (len_i < 0) return error.OutOfBoundsArrayAccess;
+        const len: usize = @intCast(len_i);
+        const elem = defaultStorageValue(field.storage);
+        const elems = try self.alloc.alloc(Value, len);
+        defer self.alloc.free(elems);
+        @memset(elems, elem);
+        const addr = try self.store.allocateArray(self.currentModuleIdx(), type_idx, elems);
+        try self.push(.{ .array_ref = addr });
+    }
+
+    fn gcArrayNewFixed(self: *Interpreter, af: instr.ArrayNewFixed) Error!void {
+        const mod = self.currentModule();
+        const field = try arrayFieldOf(mod, af.type_idx);
+        const count: usize = @intCast(af.count);
+        if (self.stack.items.len < count) return error.TypeMismatch;
+        const start = self.stack.items.len - count;
+        for (self.stack.items[start..]) |*slot| {
+            slot.* = try self.packStorageFor(field.storage, slot.*, mod);
+        }
+        const addr = try self.store.allocateArray(self.currentModuleIdx(), af.type_idx, self.stack.items[start..]);
+        self.stack.items.len = start;
+        try self.push(.{ .array_ref = addr });
+    }
+
+    fn gcArrayGet(self: *Interpreter, type_idx: u32, mode: UnpackMode) Error!void {
+        const mod = self.currentModule();
+        const field = try arrayFieldOf(mod, type_idx);
+        const idx_i = self.popI32();
+        const rv = self.stack.pop().?;
+        const addr = try self.arrayRefAddr(rv);
+        _ = try self.ensureArrayObjectType(addr, type_idx, mod);
+        const obj = self.store.arrays.items[addr];
+        const idx_u: u32 = @bitCast(idx_i);
+        if (idx_u >= obj.elements.len) return error.OutOfBoundsArrayAccess;
+        const raw = obj.elements[@intCast(idx_u)];
+        try self.push(try self.unpackStorageFor(field.storage, raw, mode, mod));
+    }
+
+    fn gcArraySet(self: *Interpreter, type_idx: u32) Error!void {
+        const mod = self.currentModule();
+        const field = try arrayFieldOf(mod, type_idx);
+        const val = self.stack.pop().?;
+        const idx_i = self.popI32();
+        const rv = self.stack.pop().?;
+        const addr = try self.arrayRefAddr(rv);
+        const obj_field = try self.ensureArrayObjectType(addr, type_idx, mod);
+        if (!obj_field.mutable) return error.ImmutableField;
+        const packed_val = try self.packStorageFor(field.storage, val, mod);
+        const obj = &self.store.arrays.items[addr];
+        const idx_u: u32 = @bitCast(idx_i);
+        if (idx_u >= obj.elements.len) return error.OutOfBoundsArrayAccess;
+        obj.elements[@intCast(idx_u)] = packed_val;
+    }
+
+    fn gcArrayLen(self: *Interpreter) Error!void {
+        const rv = self.stack.pop().?;
+        const addr = try self.arrayRefAddr(rv);
+        if (addr >= self.store.arrays.items.len) return error.InvalidArrayReference;
+        const obj = self.store.arrays.items[addr];
+        const len_u: u32 = @intCast(obj.elements.len);
+        try self.push(.{ .i32 = @bitCast(len_u) });
+    }
+
+    fn gcArrayFill(self: *Interpreter, type_idx: u32) Error!void {
+        const mod = self.currentModule();
+        const field = try arrayFieldOf(mod, type_idx);
+        const len_i = self.popI32();
+        const val = self.stack.pop().?;
+        const off_i = self.popI32();
+        const rv = self.stack.pop().?;
+        const addr = try self.arrayRefAddr(rv);
+        const obj_field = try self.ensureArrayObjectType(addr, type_idx, mod);
+        if (!obj_field.mutable) return error.ImmutableField;
+        const obj = &self.store.arrays.items[addr];
+        const n_u: u32 = @bitCast(len_i);
+        const off_u: u32 = @bitCast(off_i);
+        if (@as(u64, off_u) + n_u > obj.elements.len) return error.OutOfBoundsArrayAccess;
+        const packed_val = try self.packStorageFor(field.storage, val, mod);
+        var k: usize = 0;
+        while (k < n_u) : (k += 1) {
+            obj.elements[@as(usize, @intCast(off_u)) + k] = packed_val;
+        }
+    }
+
+    fn gcArrayCopy(self: *Interpreter, ac: instr.ArrayCopy) Error!void {
+        const mod = self.currentModule();
+        const dst_field = try arrayFieldOf(mod, ac.dst_type_idx);
+        _ = try arrayFieldOf(mod, ac.src_type_idx);
+        const len_i = self.popI32();
+        const src_off_i = self.popI32();
+        const src_v = self.stack.pop().?;
+        const dst_off_i = self.popI32();
+        const dst_v = self.stack.pop().?;
+        const src_addr = try self.arrayRefAddr(src_v);
+        const dst_addr = try self.arrayRefAddr(dst_v);
+        _ = try self.ensureArrayObjectType(src_addr, ac.src_type_idx, mod);
+        const dst_actual_field = try self.ensureArrayObjectType(dst_addr, ac.dst_type_idx, mod);
+        if (!dst_actual_field.mutable) return error.ImmutableField;
+        const n_u: u32 = @bitCast(len_i);
+        const src_off_u: u32 = @bitCast(src_off_i);
+        const dst_off_u: u32 = @bitCast(dst_off_i);
+        const src_obj = &self.store.arrays.items[src_addr];
+        const dst_obj = &self.store.arrays.items[dst_addr];
+        if (@as(u64, src_off_u) + n_u > src_obj.elements.len) return error.OutOfBoundsArrayAccess;
+        if (@as(u64, dst_off_u) + n_u > dst_obj.elements.len) return error.OutOfBoundsArrayAccess;
+        if (n_u == 0) return;
+        const temp = try self.alloc.alloc(Value, n_u);
+        defer self.alloc.free(temp);
+        var k: usize = 0;
+        while (k < n_u) : (k += 1) {
+            const raw = src_obj.elements[@as(usize, @intCast(src_off_u)) + k];
+            temp[k] = try self.packStorageFor(dst_field.storage, raw, mod);
+        }
+        k = 0;
+        while (k < n_u) : (k += 1) {
+            dst_obj.elements[@as(usize, @intCast(dst_off_u)) + k] = temp[k];
+        }
+    }
+
+    fn gcRefTest(self: *Interpreter, ht: HeapType, nullable: bool) Error!void {
+        const mod = self.currentModule();
+        try checkHeapType(mod, ht);
+        const v = self.stack.pop().?;
+        const matched = try self.valueMatches(v, nullable, ht, mod);
+        try self.push(.{ .i32 = if (matched) 1 else 0 });
+    }
+
+    fn gcRefCast(self: *Interpreter, ht: HeapType, nullable: bool) Error!void {
+        const mod = self.currentModule();
+        try checkHeapType(mod, ht);
+        const v = self.stack.pop().?;
+        if (!try self.valueMatches(v, nullable, ht, mod)) return error.CastFailure;
+        try self.push(v);
+    }
+
+    fn gcBrOnCast(self: *Interpreter, bc: instr.CastBranch, on_fail: bool) Error!bool {
+        const mod = self.currentModule();
+        try checkHeapType(mod, bc.src_heap);
+        try checkHeapType(mod, bc.dst_heap);
+        if (self.stack.items.len == 0) return error.TypeMismatch;
+        const v = self.stack.items[self.stack.items.len - 1];
+        const matched = try self.valueMatches(v, bc.dst_nullable, bc.dst_heap, mod);
+        if (matched != on_fail) {
+            return try self.doBranch(bc.label);
+        }
+        return false;
+    }
+
+    fn gcAnyConvertExtern(self: *Interpreter) Error!void {
+        const v = self.stack.pop().?;
+        const out: Value = switch (v) {
+            .externref => |p| if (p) |ptr|
+                self.store.unwrapExtern(ptr) orelse .{ .externref = ptr }
+            else
+                value.nullValueForHeapType(.any),
+            else => return error.TypeMismatch,
+        };
+        try self.push(out);
+    }
+
+    fn gcExternConvertAny(self: *Interpreter) Error!void {
+        const v = self.stack.pop().?;
+        if (isNullRef(v)) {
+            try self.push(.{ .externref = null });
+            return;
+        }
+        const out: Value = switch (v) {
+            .externref => v,
+            .i31, .struct_ref, .array_ref => .{ .externref = try self.store.wrapExtern(v) },
+            else => return error.TypeMismatch,
+        };
+        try self.push(out);
     }
 
     /// 値スタックから n 個を「元の順序」で取り出す（引数取り出し用）。
@@ -1140,18 +1692,36 @@ pub const Interpreter = struct {
 
     /// 分岐を実行し、関数リターンなら呼び出し元へ復帰する。
     /// invoke 全体が完了したら true を返す。
-    fn doBranch(self: *Interpreter, depth: u32) bool {
-        if (self.branch(depth)) return self.leaveFunction();
+    fn doBranch(self: *Interpreter, depth: u32) Error!bool {
+        if (try self.branch(depth)) return self.leaveFunction();
         return false;
     }
 
     /// ラベル深度 depth への分岐。関数リターンなら true を返す。
-    fn branch(self: *Interpreter, depth: u32) bool {
+    fn branch(self: *Interpreter, depth: u32) Error!bool {
         const target_idx = self.controls.items.len - 1 - depth;
         const target = self.controls.items[target_idx];
         // loop ラベルへの分岐はパラメータを保持（継続）、それ以外（block/if/func）は
         // 結果のみ残す（パラメータは破棄）。
         const keep = if (target.kind == .loop) target.param_arity else target.result_arity;
+        // 未検証バイトコードでもスタック不足でアンダーフロー/OOB しないこと。
+        if (self.stack.items.len < keep or
+            self.stack.items.len < target.stack_base + keep)
+        {
+            return error.TypeMismatch;
+        }
+        // 分岐値はスタックの「先頭」keep 個なので、余分な値の下にある場合でも
+        // スタック先頭から target.stack_base へ移動してから切り詰める。
+        if (keep > 0) {
+            const src_start = self.stack.items.len - keep;
+            if (target.stack_base < src_start) {
+                std.mem.copyForwards(
+                    Value,
+                    self.stack.items[target.stack_base..][0..keep],
+                    self.stack.items[src_start..][0..keep],
+                );
+            }
+        }
         self.stack.items.len = target.stack_base + keep;
         if (target.kind == .loop) {
             self.controls.items.len = target_idx + 1;
@@ -2224,6 +2794,13 @@ pub const Interpreter = struct {
 
 // ---- 自由関数 ----
 
+fn isDefaultableValType(t: ValType) bool {
+    return switch (t) {
+        .ref => |rt| rt.nullable,
+        else => true,
+    };
+}
+
 fn zeroValue(t: ValType) Value {
     return switch (t) {
         .i32 => .{ .i32 = 0 },
@@ -2258,6 +2835,7 @@ fn expandLocals(a: std.mem.Allocator, body: FunctionBody, args: []const Value) !
     for (args, 0..) |p, i| locals[i] = p;
     var idx = args.len;
     for (body.locals) |d| {
+        if (!isDefaultableValType(d.val_type)) return error.TypeMismatch;
         const z = zeroValue(d.val_type);
         for (0..d.count) |_| {
             locals[idx] = z;
@@ -2431,6 +3009,67 @@ fn makeFixtureTypes(comptime types: []const module.FuncType, comptime func_type_
     return .{ .arena = arena, .interp = interp };
 }
 
+/// GC 型（struct/array）を含む型セクションを直接指定する fixture。
+fn makeGcFixture(comptime types: []const module.SubType, comptime func_type_idx: usize, locals: []const module.LocalDecl, code: []const u8) !Fixture {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const ft = switch (types[func_type_idx].composite) {
+        .func => |f| f,
+        else => unreachable,
+    };
+
+    const st = try a.create(Store);
+    st.* = Store.init(a);
+    const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+
+    const types_arr = try a.alloc(module.SubType, types.len);
+    @memcpy(types_arr, types);
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = @intCast(func_type_idx);
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = locals, .code = code };
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types_arr,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const inst = try a.create(Instance);
+    const ifuncs = try a.alloc(FuncAddr, 1);
+    ifuncs[0] = func_addr;
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
+    return .{ .arena = arena, .interp = interp };
+}
+
 test "invoke returns const" {
     var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &.{ 0x41, 0x2A, 0x0B });
     defer fx.deinit();
@@ -2499,6 +3138,34 @@ test "branch out of block" {
     // (func (result i32)
     //   block $b (result i32) i32.const 7 ; br 0 ; i32.const 99 ; end)
     const code = [_]u8{ 0x02, 0x7F, 0x41, 0x07, 0x0C, 0x00, 0x41, 0x63, 0x0B, 0x0B };
+    var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 1), r.len);
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "branch moves topmost result values down to target base" {
+    // (func (result i32)
+    //   block (result i32) i32.const 100 ; i32.const 7 ; br 0 ; end)
+    const code = [_]u8{
+        0x02, 0x7F, // block (result i32)
+        0x41, 0x64, // i32.const 100
+        0x41, 0x07, // i32.const 7
+        0x0C, 0x00, // br 0
+        0x0B, // end block
+        0x0B, // end func
+    };
+    var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 1), r.len);
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "return moves topmost result value down to function base" {
+    // (func (result i32) i32.const 99 ; i32.const 7 ; return)
+    const code = [_]u8{ 0x41, 0x63, 0x41, 0x07, 0x0F, 0x0B };
     var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
     defer fx.deinit();
     const r = try fx.interp.invoke(0, &.{});
@@ -2866,7 +3533,7 @@ fn makeCallFixture(comptime specs: []const struct {
     const st = try a.create(Store);
     st.* = Store.init(a);
     const addrs = try a.alloc(FuncAddr, n);
-    const types = try a.alloc(module.SubType, n);
+    const types = try a.alloc(module.SubType, n + 1);
     const funcs = try a.alloc(u32, n);
     const bodies = try a.alloc(FunctionBody, n);
     for (0..n) |i| {
@@ -3894,7 +4561,7 @@ fn makeTableFixtureTyped(
     errdefer testing.allocator.destroy(st);
     st.* = Store.init(testing.allocator);
     const addrs = try a.alloc(FuncAddr, n);
-    const types = try a.alloc(module.SubType, n);
+    const types = try a.alloc(module.SubType, n + 1);
     const funcs = try a.alloc(u32, n);
     const bodies = try a.alloc(FunctionBody, n);
     for (0..n) |i| {
@@ -3904,8 +4571,10 @@ fn makeTableFixtureTyped(
         addrs[i] = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = @intCast(i) } } });
         bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
     }
+    // 具象型インデックスを使う GC 要素型テーブルのテスト用に struct 型を 1 つ足す。
+    types[n] = .{ .composite = .{ .struct_ = .{ .fields = &.{} } } };
 
-    const table_addr = try st.allocateTable(table_type);
+    const table_addr = try st.allocateTableInModule(table_type, types);
 
     const m = try a.create(Module);
     m.* = .{
@@ -6179,4 +6848,458 @@ test "ref.null with out-of-range type index traps" {
     var e2e = try setupModule(&bytes);
     defer e2e.deinit();
     try testing.expectError(error.InvalidTypeIndex, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "gc struct.new/get/set end to end" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } },
+        .{ .composite = .{ .struct_ = .{ .fields = &.{
+            .{ .storage = .{ .val = .i32 }, .mutable = true },
+            .{ .storage = .{ .val = .i32 }, .mutable = true },
+        } } } },
+    };
+    const ref_ty = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ref_ty }};
+    const code = [_]u8{
+        0x41, 0x0A, // i32.const 10
+        0x41, 0x14, // i32.const 20
+        0xFB, 0x00, 0x01, // struct.new 1
+        0x22, 0x00, // local.tee 0
+        0x41, 0x05, // i32.const 5
+        0xFB, 0x05, 0x01, 0x00, // struct.set 1 0
+        0x20, 0x00,
+        0xFB, 0x02, 0x01, 0x00, // struct.get 1 0 => 5
+        0x20, 0x00,
+        0xFB, 0x02, 0x01, 0x01, // struct.get 1 1 => 20
+        0x6A, // i32.add
+        0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 1), r.len);
+    try testing.expectEqual(Value{ .i32 = 25 }, r[0]);
+}
+
+test "gc struct packed fields use signed and unsigned get" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{ .i32, .i32 } } } },
+        .{ .composite = .{ .struct_ = .{ .fields = &.{
+            .{ .storage = .i8, .mutable = false },
+        } } } },
+    };
+    const ref_ty = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ref_ty }};
+    const code = [_]u8{
+        0x41, 0x7F, // i32.const -1
+        0xFB, 0x00, 0x01, // struct.new 1
+        0x22, 0x00, // local.tee 0
+        0xFB, 0x03, 0x01, 0x00, // struct.get_s 1 0 => -1
+        0x20, 0x00,
+        0xFB, 0x04, 0x01, 0x00, // struct.get_u 1 0 => 255
+        0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 2), r.len);
+    try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
+    try testing.expectEqual(Value{ .i32 = 255 }, r[1]);
+}
+
+test "gc struct.new_default initializes fields to zero" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } },
+        .{ .composite = .{ .struct_ = .{ .fields = &.{
+            .{ .storage = .{ .val = .i32 }, .mutable = true },
+        } } } },
+    };
+    const ref_ty = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ref_ty }};
+    const code = [_]u8{
+        0xFB, 0x01, 0x01, // struct.new_default 1
+        0x22, 0x00,
+        0xFB, 0x02, 0x01, 0x00, // struct.get 1 0
+        0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 0 }, r[0]);
+}
+
+test "gc struct.set to immutable field traps" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } },
+        .{ .composite = .{ .struct_ = .{ .fields = &.{
+            .{ .storage = .{ .val = .i32 }, .mutable = false },
+        } } } },
+    };
+    const ref_ty = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ref_ty }};
+    const code = [_]u8{
+        0x41, 0x00,
+        0xFB, 0x00,
+        0x01, 0x22,
+        0x00, 0x41,
+        0x01, 0xFB,
+        0x05, 0x01,
+        0x00, 0x41,
+        0x00, 0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    try testing.expectError(error.ImmutableField, fx.interp.invoke(0, &.{}));
+}
+
+test "gc array.new/get/set/len end to end" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{ .i32, .i32, .i32 } } } },
+        .{ .composite = .{ .array = .{ .field = .{ .storage = .{ .val = .i32 }, .mutable = true } } } },
+    };
+    const ref_ty = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ref_ty }};
+    const code = [_]u8{
+        0x41, 0x07, // i32.const 7
+        0x41, 0x03, // i32.const 3
+        0xFB, 0x06, 0x01, // array.new 1
+        0x21, 0x00, 0x20,
+        0x00, 0x41, 0x00,
+        0xFB, 0x0B, 0x01, // array.get 1 0 => 7
+        0x20, 0x00, 0x41,
+        0x01, 0x41, 0x09,
+        0xFB, 0x0E, 0x01, // array.set 1 1 = 9
+        0x20, 0x00, 0x41,
+        0x01,
+        0xFB, 0x0B, 0x01, // array.get 1 1 => 9
+        0x20, 0x00,
+        0xFB, 0x0F, // array.len => 3
+        0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 3), r.len);
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+    try testing.expectEqual(Value{ .i32 = 9 }, r[1]);
+    try testing.expectEqual(Value{ .i32 = 3 }, r[2]);
+}
+
+test "gc array.new_default, new_fixed, copy, and fill" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{ .i32, .i32, .i32 } } } },
+        .{ .composite = .{ .array = .{ .field = .{ .storage = .{ .val = .i32 }, .mutable = true } } } },
+    };
+    const ref_ty = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    const locals = [_]module.LocalDecl{
+        .{ .count = 2, .val_type = ref_ty },
+        .{ .count = 1, .val_type = .i32 },
+    };
+    const code = [_]u8{
+        0x41, 0x02, // i32.const 2
+        0xFB, 0x07, 0x01, // array.new_default 1
+        0x21, 0x00, 0x41,
+        0x04, 0x41, 0x05,
+        0xFB, 0x08, 0x01, 0x02, // array.new_fixed 1 2
+        0x21, 0x01, 0x20, 0x00,
+        0x41, 0x00,
+        0xFB, 0x0B, 0x01, // get default[0] => 0
+        0x21, 0x02, 0x20,
+        0x00, 0x41, 0x00,
+        0x20, 0x01, 0x41,
+        0x00, 0x41, 0x02,
+        0xFB, 0x11, 0x01, 0x01, // array.copy 1 1
+        0x20, 0x00, 0x41, 0x00,
+        0x41, 0x09, 0x41, 0x01,
+        0xFB, 0x10, 0x01, // array.fill 1 (offset 0, value 9, len 1)
+        0x20, 0x00, 0x41,
+        0x00,
+        0xFB, 0x0B, 0x01, // get0 => 9
+        0x20, 0x00, 0x41,
+        0x01,
+        0xFB, 0x0B, 0x01, // get1 => 5
+        0x20, 0x02, 0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 3), r.len);
+    try testing.expectEqual(Value{ .i32 = 9 }, r[0]);
+    try testing.expectEqual(Value{ .i32 = 5 }, r[1]);
+    try testing.expectEqual(Value{ .i32 = 0 }, r[2]);
+}
+
+test "gc i31 truncates to 31 bits with signed and unsigned get" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{.i32}, .results = &.{ .i32, .i32 } } } },
+    };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ValType{ .ref = .{ .nullable = true, .heap_type = .i31 } } }};
+    const code = [_]u8{
+        0x20, 0x00, // local.get 0
+        0xFB, 0x1C, // ref.i31
+        0x22, 0x01, // local.tee 1
+        0xFB, 0x1D, // i31.get_s
+        0x20, 0x01,
+        0xFB, 0x1E, // i31.get_u
+        0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const neg = try fx.interp.invoke(0, &.{.{ .i32 = -1 }});
+    try testing.expectEqual(Value{ .i32 = -1 }, neg[0]);
+    try testing.expectEqual(Value{ .i32 = 0x7FFFFFFF }, neg[1]);
+    const min = try fx.interp.invoke(0, &.{.{ .i32 = -2147483648 }});
+    try testing.expectEqual(Value{ .i32 = 0 }, min[0]);
+    try testing.expectEqual(Value{ .i32 = 0 }, min[1]);
+    const pos = try fx.interp.invoke(0, &.{.{ .i32 = 123 }});
+    try testing.expectEqual(Value{ .i32 = 123 }, pos[0]);
+    try testing.expectEqual(Value{ .i32 = 123 }, pos[1]);
+}
+
+test "gc ref.test and ref.test_null check structural subtyping" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{ .i32, .i32, .i32, .i32, .i32 } } } },
+        .{ .final = false, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+        .{ .supertypes = &.{1}, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+    };
+    const locals = [_]module.LocalDecl{
+        .{ .count = 1, .val_type = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } } },
+        .{ .count = 1, .val_type = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 2 } } } },
+    };
+    const code = [_]u8{
+        0xFB, 0x01, 0x02, // struct.new_default 2
+        0x21, 0x01, 0x20,
+        0x01,
+        0xFB, 0x14, 0x01, // ref.test 1 => 1
+        0x20, 0x01,
+        0xFB, 0x14, 0x02, // ref.test 2 => 1
+        0x20, 0x01,
+        0xFB, 0x14, 0x00, // ref.test func type 0 => 0
+        0x20, 0x00,
+        0xFB, 0x14, 0x01, // ref.test 1 on null => 0
+        0x20, 0x00,
+        0xFB, 0x15, 0x01, // ref.test_null 1 on null => 1
+        0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 5), r.len);
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    try testing.expectEqual(Value{ .i32 = 1 }, r[1]);
+    try testing.expectEqual(Value{ .i32 = 0 }, r[2]);
+    try testing.expectEqual(Value{ .i32 = 0 }, r[3]);
+    try testing.expectEqual(Value{ .i32 = 1 }, r[4]);
+}
+
+test "gc ref.cast succeeds and traps on mismatch" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } },
+        .{ .final = false, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+        .{ .supertypes = &.{1}, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+    };
+    const locals0 = [_]module.LocalDecl{.{ .count = 1, .val_type = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } } }};
+    const ok_code = [_]u8{
+        0xFB, 0x01, 0x02,
+        0xFB, 0x16, 0x01, // ref.cast 1
+        0x1A, // drop
+        0x41,
+        0x07,
+        0x0B,
+    };
+    {
+        var fx = try makeGcFixture(&types, 0, &locals0, &ok_code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+    }
+    // subtype ではない型 1 の値を型 2 へ cast するとトラップ。
+    const bad_code = [_]u8{
+        0xFB, 0x01, 0x01,
+        0xFB, 0x16, 0x02,
+        0x1A, 0x41, 0x00,
+        0x0B,
+    };
+    {
+        var fx = try makeGcFixture(&types, 0, &locals0, &bad_code);
+        defer fx.deinit();
+        try testing.expectError(error.CastFailure, fx.interp.invoke(0, &.{}));
+    }
+    // ref.cast_null は null を許容する。
+    const nullable_code = [_]u8{
+        0x20, 0x00,
+        0xFB, 0x17, 0x01, // ref.cast_null 1
+        0xD1, // ref.is_null
+        0x0B,
+    };
+    {
+        var fx = try makeGcFixture(&types, 0, &locals0, &nullable_code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    }
+}
+
+test "gc br_on_cast moves branch value above extra stack operands" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } },
+        .{ .final = false, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+        .{ .supertypes = &.{1}, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+    };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } } }};
+    const code = [_]u8{
+        0xFB, 0x01, 0x02, // struct.new_default 2
+        0x21, 0x00,
+        0x02, 0x7F, // block (result i32; 実行時は参照値を 1 個運ぶ)
+        0x41, 0x63, // i32.const 99 (余分な値)
+        0x20, 0x00,
+        0xFB, 0x18, 0x00, 0x00, 0x01, 0x01, // br_on_cast 0 castop=0 (1 -> 1)
+        0x1A, // drop
+        0x41,
+        0x00,
+        0x0B, // end block
+        0xFB, 0x14, 0x01, // ref.test 1
+        0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "gc table stores and loads typed GC references" {
+    const table_type = module.TableType{
+        .elem_type = .{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } },
+        .limits = .{ .min = 1, .max = null },
+    };
+    // type 0: () -> i32 (テスト関数), type 1: struct (makeTableFixtureTyped が追加)。
+    // i32.const 0 ; struct.new_default 1 ; table.set 0
+    // i32.const 0 ; table.get 0 ; ref.is_null -> 0 を返す。
+    const code = [_]u8{
+        0x41, 0x00,
+        0xFB, 0x01,
+        0x01, 0x26,
+        0x00, 0x41,
+        0x00, 0x25,
+        0x00, 0xD1,
+        0x0B,
+    };
+    var fx = try makeTableFixtureTyped(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &code },
+    }, table_type);
+    defer fx.deinit();
+    try testing.expect(std.meta.activeTag(fx.interp.store.table(fx.table_addr).elements) == .values);
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 0 }, r[0]);
+}
+
+test "gc br_on_cast branches on match" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } },
+        .{ .final = false, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+        .{ .supertypes = &.{1}, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+    };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } } }};
+    const code = [_]u8{
+        0xFB, 0x01, 0x02, // struct.new_default 2
+        0x21, 0x00,
+        0x02, 0x40, // block (empty)
+        0x20, 0x00,
+        0xFB, 0x18, 0x00, 0x00, 0x01, 0x01, // br_on_cast 0 castop=0 (1 -> 1)
+        0x1A, // drop
+        0x41,
+        0x00,
+        0x0F, // return
+        0x0B, // end block
+        0x41,
+        0x01,
+        0x0B,
+    };
+    var fx = try makeGcFixture(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "gc br_on_cast_fail branches on mismatch" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } },
+        .{ .final = false, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+        .{ .supertypes = &.{1}, .composite = .{ .struct_ = .{ .fields = &.{} } } },
+    };
+    const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } } }};
+    const mismatch_code = [_]u8{
+        0xFB, 0x01, 0x01, // struct.new_default 1
+        0x21, 0x00, 0x02,
+        0x40, 0x20, 0x00,
+        0xFB, 0x19, 0x00, 0x00, 0x01, 0x02, // br_on_cast_fail cast 1 -> 2
+        0x1A, 0x41, 0x00, 0x0F, 0x0B, 0x41,
+        0x01, 0x0B,
+    };
+    {
+        var fx = try makeGcFixture(&types, 0, &locals, &mismatch_code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    }
+    const match_code = [_]u8{
+        0xFB, 0x01, 0x02,
+        0x21, 0x00, 0x02,
+        0x40, 0x20, 0x00,
+        0xFB, 0x19, 0x00, 0x00, 0x01, 0x01, // cast 1 -> 1 succeeds
+        0x1A, 0x41, 0x01, 0x0F, 0x0B, 0x41,
+        0x00, 0x0B,
+    };
+    {
+        var fx = try makeGcFixture(&types, 0, &locals, &match_code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    }
+}
+
+test "gc any.convert_extern and extern.convert_any round-trip" {
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } },
+    };
+    const code = [_]u8{
+        0x41, 0x2A, // i32.const 42
+        0xFB, 0x1C, // ref.i31
+        0xFB, 0x1B, // extern.convert_any
+        0xFB, 0x1A, // any.convert_extern
+        0xFB, 0x1E, // i31.get_u
+        0x0B,
+    };
+    {
+        var fx = try makeGcFixture(&types, 0, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+    }
+    const null_code = [_]u8{
+        0xD0, 0x6F, // ref.null extern
+        0xFB, 0x1A, // any.convert_extern
+        0xD1, // ref.is_null
+        0x0B,
+    };
+    {
+        var fx = try makeGcFixture(&types, 0, &.{}, &null_code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    }
+}
+
+test "gc instructions decode and execute end to end from binary" {
+    // type 0: () -> i32; func 0: i32.const 7; ref.i31; i31.get_s
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, 0x03,
+        0x02, 0x01, 0x00, 0x0A, 0x0A, 0x01, 0x08, 0x00,
+        0x41, 0x07, 0xFB, 0x1C, 0xFB, 0x1D, 0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
 }

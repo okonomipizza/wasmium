@@ -36,6 +36,8 @@ pub const Error = error{
     UnknownWasiImport,
     /// WASI インポートが関数でない（WASI インポートは全て関数のはず）。
     WasiImportNotFunc,
+    /// WASI インポートの宣言型が host 実装と両立しない。
+    WasiImportTypeMismatch,
     /// インポートの型インデックスが範囲外。
     InvalidTypeIndex,
     /// エントリポイント（`_start` または start セクション）が無い。
@@ -133,23 +135,32 @@ pub const Engine = struct {
         var d = decoder.Decoder.init(arena.allocator(), bytes);
         const m = try d.decode();
 
-        const imports = try self.resolveImports(&m);
-        defer self.alloc.free(imports);
-
-        // instantiate が store へ割り当てた分を、後続の append 失敗時に巻き戻すため
-        // 事前の長さを控えておく。
+        // resolveImports が host 関数を Store へ追加するため、その失敗も
+        // 含めて巻き戻せるよう事前長をここで控える。
         const pre_funcs = self.store.funcs.items.len;
         const pre_mems = self.store.mems.items.len;
         const pre_globals = self.store.globals.items.len;
         const pre_tables = self.store.tables.items.len;
         const pre_datas = self.store.datas.items.len;
         const pre_elems = self.store.elems.items.len;
+        const pre_structs = self.store.structs.items.len;
+        const pre_arrays = self.store.arrays.items.len;
+        const pre_extern_boxes = self.store.extern_boxes.items.len;
 
-        const inst = try instance.instantiate(self.alloc, &self.store, module_idx, &m, imports);
+        const imports = self.resolveImports(&m) catch |err| {
+            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_extern_boxes);
+            return err;
+        };
+        defer self.alloc.free(imports);
+
+        const inst = instance.instantiate(self.alloc, &self.store, module_idx, &m, imports) catch |err| {
+            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_extern_boxes);
+            return err;
+        };
         var inst_mut = inst;
         errdefer {
             inst_mut.deinit(self.alloc);
-            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems);
+            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_extern_boxes);
         }
 
         try self.loaded.append(self.alloc, .{ .arena = arena, .module = m, .instance = inst });
@@ -176,6 +187,7 @@ pub const Engine = struct {
             else => return error.WasiImportNotFunc,
         };
         const func_type = m.funcType(type_idx) orelse return error.InvalidTypeIndex;
+        if (!wasi.hostDeclaredTypeCompatible(fn_enum, func_type)) return error.WasiImportTypeMismatch;
 
         // FuncInst の型は「インポートの宣言型」を使う。call 命令の引数ポップ数は
         // この型に従うため、モジュール側の期待と一致させる必要がある。
@@ -530,6 +542,27 @@ test "engine load resolves wasi imports" {
     try testing.expectEqual(@as(usize, 3), engine.loaded.items[0].instance.funcs.len);
 }
 
+test "engine load rolls back GC heap when instantiation fails" {
+    const a = testing.allocator;
+    // type 0: struct {}; type 1: () -> (); global 0: (ref null 0) = struct.new_default 0;
+    // memory min 0; active data segment at offset 0 with 4 bytes → DataOutOfBounds。
+    const wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x02, 0x5F, 0x00, 0x60, 0x00, 0x00, // types
+        0x05, 0x03, 0x01, 0x00, 0x00, // memory min 0
+        0x06, 0x08, 0x01, 0x63, 0x00, 0x00, 0xFB, 0x01, 0x00, 0x0B, // global
+        0x0B, 0x0A, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x04, 0x01, 0x02, 0x03, 0x04, // data
+    };
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+
+    try testing.expectError(error.DataOutOfBounds, engine.load(&wasm));
+    try testing.expectEqual(@as(usize, 0), engine.store.structs.items.len);
+    try testing.expectEqual(@as(usize, 0), engine.store.arrays.items.len);
+    try testing.expectEqual(@as(usize, 0), engine.store.funcs.items.len);
+    try testing.expectEqual(@as(usize, 0), engine.loaded.items.len);
+}
+
 test "engine rejects unknown wasi import" {
     const a = testing.allocator;
     // インポート "wasi_snapshot_preview1"."not_a_real_fn" のみを持つモジュール。
@@ -540,6 +573,47 @@ test "engine rejects unknown wasi import" {
     defer engine.deinit();
 
     try testing.expectError(error.UnknownWasiImport, engine.load(wasm));
+}
+
+test "engine rejects wasi import with mismatched signature" {
+    const a = testing.allocator;
+    const wasm = try buildWrongWasiImportWasm(a);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+
+    try testing.expectError(error.WasiImportTypeMismatch, engine.load(wasm));
+    // 失敗したインポート解決の host 関数割り当ては巻き戻る。
+    try testing.expectEqual(@as(usize, 0), engine.store.funcs.items.len);
+    try testing.expectEqual(@as(usize, 0), engine.loaded.items.len);
+}
+
+fn buildWrongWasiImportWasm(a: std.mem.Allocator) ![]u8 {
+    var b = Builder{ .a = a };
+    try b.list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+    // 型: ()->()
+    var s = Builder{ .a = a };
+    try s.uleb(1);
+    try s.byte(0x60);
+    try s.uleb(0);
+    try s.uleb(0);
+    try b.byte(1);
+    try b.uleb(s.list.items.len);
+    try b.list.appendSlice(a, s.list.items);
+    s.list.deinit(a);
+    // インポート: args_get だが署名は ()->()
+    var im = Builder{ .a = a };
+    try im.uleb(1);
+    try im.str(wasi_module_name);
+    try im.str("args_get");
+    try im.byte(0x00);
+    try im.uleb(0);
+    try b.byte(2);
+    try b.uleb(im.list.items.len);
+    try b.list.appendSlice(a, im.list.items);
+    im.list.deinit(a);
+    return b.list.toOwnedSlice(a);
 }
 
 fn buildUnknownImportWasm(a: std.mem.Allocator) ![]u8 {

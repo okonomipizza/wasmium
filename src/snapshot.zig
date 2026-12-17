@@ -30,9 +30,11 @@ pub const magic: []const u8 = "wsmp";
 ///   - v5: memory64/table64 対応（Limits に addr_type を追加）。
 ///   - v6: typed references 対応（ValType に nullable + HeapType を追加。
 ///         型セクションを SubType / CompositeType / 再帰グループ対応にする）。
+///   - v7: GC 対応（Store に struct/array ヒープ列を追加、
+///         Value に struct_ref / array_ref / i31 タグを追加）。
 ///         payload 配置が非互換なため、旧バージョンの snapshot は
 ///         `error.UnsupportedVersion` で明示的に拒否する（互換リーダは持たない）。
-pub const format_version: u32 = 6;
+pub const format_version: u32 = 7;
 
 /// ヘッダの TLV セクション種別。
 const SECTION_ENGINE_VERSION: u8 = 1;
@@ -74,6 +76,8 @@ pub const DeserializeError = error{
     InvalidExternTag,
     /// Module.funcs の型インデックスが types の範囲外。
     InvalidTypeIndex,
+    /// 宣言されたサブタイプ関係が不正（循環・final スーパータイプ・複合型不一致等）。
+    InvalidSubtype,
     /// Module.bodies と funcs の個数が一致しない。
     InvalidBodiesCount,
     /// Instance のマッピング配列長が Module の宣言と矛盾する。
@@ -220,6 +224,22 @@ fn writeStoreBody(w: *Writer, s: *const Store) SerializeError!void {
 
     try w.int(u32, @intCast(s.elems.items.len));
     for (s.elems.items) |e| try writeElem(w, e);
+
+    try w.int(u32, @intCast(s.structs.items.len));
+    for (s.structs.items) |st| {
+        try w.int(u32, st.module_idx);
+        try w.int(u32, st.type_idx);
+        try w.int(u32, @intCast(st.fields.len));
+        for (st.fields) |fv| try writeValue(w, fv);
+    }
+
+    try w.int(u32, @intCast(s.arrays.items.len));
+    for (s.arrays.items) |arr| {
+        try w.int(u32, arr.module_idx);
+        try w.int(u32, arr.type_idx);
+        try w.int(u32, @intCast(arr.elements.len));
+        for (arr.elements) |av| try writeValue(w, av);
+    }
 }
 
 fn writeFunc(w: *Writer, f: store.FuncInst) std.mem.Allocator.Error!void {
@@ -380,9 +400,10 @@ fn writeGlobal(w: *Writer, g: store.GlobalInst) SerializeError!void {
 }
 
 fn writeValue(w: *Writer, v: Value) SerializeError!void {
-    // タグは ValueTag の enum 順（i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5, v128=6）。
+    // タグは ValueTag の enum 順（i32=0, …, v128=6, struct_ref=7, array_ref=8, i31=9）。
     // 浮動小数は @bitCast で生ビットを保存（NaN ペイロード・±0 を壊さない）。
-    // funcref は null フラグ + 関数アドレス。externref はポインタであり直列化不可。
+    // funcref/struct_ref/array_ref は null フラグ + アドレス。
+    // externref はポインタであり直列化不可。
     try w.byte(@intFromEnum(std.meta.activeTag(v)));
     switch (v) {
         .i32 => |x| try w.int(i32, x),
@@ -399,12 +420,34 @@ fn writeValue(w: *Writer, v: Value) SerializeError!void {
         },
         .externref => return error.ExternRefNotSerializable,
         .v128 => |x| try w.bytes(&x),
+        .struct_ref => |a| {
+            if (a) |addr| {
+                try w.byte(1);
+                try w.int(u32, addr);
+            } else {
+                try w.byte(0);
+            }
+        },
+        .array_ref => |a| {
+            if (a) |addr| {
+                try w.byte(1);
+                try w.int(u32, addr);
+            } else {
+                try w.byte(0);
+            }
+        },
+        .i31 => |x| try w.int(u32, @as(u32, x) & 0x7FFFFFFF),
     }
 }
 
 fn writeTable(w: *Writer, t: store.TableInst) SerializeError!void {
     try writeValType(w, t.type.elem_type);
     try writeLimits(w, t.type.limits);
+    switch (t.elements) {
+        .funcs => try w.byte(0),
+        .externs => return error.ExternRefNotSerializable,
+        .values => try w.byte(2),
+    }
     try w.int(u32, @intCast(t.len()));
     switch (t.elements) {
         .funcs => |es| {
@@ -417,7 +460,8 @@ fn writeTable(w: *Writer, t: store.TableInst) SerializeError!void {
                 }
             }
         },
-        .externs => return error.ExternRefNotSerializable,
+        .values => |vs| for (vs) |v| try writeValue(w, v),
+        .externs => unreachable,
     }
 }
 
@@ -573,6 +617,18 @@ fn readStoreBody(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeErr
     while (i < elems_len) : (i += 1) {
         try readElem(alloc, r, s);
     }
+
+    const structs_len = try r.int(u32);
+    i = 0;
+    while (i < structs_len) : (i += 1) {
+        try readStruct(alloc, r, s);
+    }
+
+    const arrays_len = try r.int(u32);
+    i = 0;
+    while (i < arrays_len) : (i += 1) {
+        try readArray(alloc, r, s);
+    }
 }
 
 fn readFunc(a: std.mem.Allocator, r: *Reader) DeserializeError!store.FuncInst {
@@ -634,6 +690,13 @@ fn readValue(r: *Reader) DeserializeError!Value {
             @memcpy(&v, bytes);
             break :blk Value{ .v128 = v };
         },
+        @intFromEnum(ValueTag.struct_ref) => Value{ .struct_ref = if (try r.boolean()) try r.int(u32) else null },
+        @intFromEnum(ValueTag.array_ref) => Value{ .array_ref = if (try r.boolean()) try r.int(u32) else null },
+        @intFromEnum(ValueTag.i31) => blk: {
+            const raw = try r.int(u32);
+            if (raw > 0x7FFFFFFF) return error.InvalidValType;
+            break :blk Value{ .i31 = @intCast(raw) };
+        },
         else => error.InvalidValType,
     };
 }
@@ -641,24 +704,31 @@ fn readValue(r: *Reader) DeserializeError!Value {
 fn readTable(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
     const elem_type = try readValType(r);
     const limits = try readLimits(r);
+    const kind = try r.byte();
     const len = try r.count();
-    const is_extern_table = switch (elem_type) {
-        .ref => |rt| std.meta.activeTag(rt.heap_type) == .extern_ or std.meta.activeTag(rt.heap_type) == .noextern,
-        else => true,
-    };
-    if (!is_extern_table) {
-        const elements = try alloc.alloc(?store.FuncAddr, len);
-        errdefer alloc.free(elements);
-        for (elements) |*e| {
-            e.* = if (try r.boolean()) try r.int(u32) else null;
-        }
-        try s.tables.append(alloc, .{
-            .type = .{ .elem_type = elem_type, .limits = limits },
-            .elements = .{ .funcs = elements },
-        });
-    } else {
+    switch (kind) {
+        0 => {
+            const elements = try alloc.alloc(?store.FuncAddr, len);
+            errdefer alloc.free(elements);
+            for (elements) |*e| {
+                e.* = if (try r.boolean()) try r.int(u32) else null;
+            }
+            try s.tables.append(alloc, .{
+                .type = .{ .elem_type = elem_type, .limits = limits },
+                .elements = .{ .funcs = elements },
+            });
+        },
+        2 => {
+            const elements = try alloc.alloc(Value, len);
+            errdefer alloc.free(elements);
+            for (elements) |*e| e.* = try readValue(r);
+            try s.tables.append(alloc, .{
+                .type = .{ .elem_type = elem_type, .limits = limits },
+                .elements = .{ .values = elements },
+            });
+        },
         // externref テーブルは直列化されない（writeTable が error を返す）。
-        return error.InvalidValType;
+        else => return error.InvalidValType,
     }
 }
 
@@ -674,6 +744,26 @@ fn readElem(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!vo
     const funcs = try readU32Slice(alloc, r);
     errdefer alloc.free(funcs);
     try s.elems.append(alloc, .{ .funcs = funcs, .dropped = dropped });
+}
+
+fn readStruct(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
+    const module_idx = try r.int(u32);
+    const type_idx = try r.int(u32);
+    const len = try r.count();
+    const fields = try alloc.alloc(Value, len);
+    errdefer alloc.free(fields);
+    for (fields) |*f| f.* = try readValue(r);
+    try s.structs.append(alloc, .{ .module_idx = module_idx, .type_idx = type_idx, .fields = fields });
+}
+
+fn readArray(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
+    const module_idx = try r.int(u32);
+    const type_idx = try r.int(u32);
+    const len = try r.count();
+    const elements = try alloc.alloc(Value, len);
+    errdefer alloc.free(elements);
+    for (elements) |*e| e.* = try readValue(r);
+    try s.arrays.append(alloc, .{ .module_idx = module_idx, .type_idx = type_idx, .elements = elements });
 }
 
 // ---- Module / Instance / WasiCtx の直列化 ---------------------------------
@@ -1302,7 +1392,7 @@ pub fn deserializeEngine(alloc: std.mem.Allocator, bytes: []const u8) Deserializ
     if (r.remaining() != 0) return error.TrailingData;
 
     // 相互参照の整合（入力は信用できない）。
-    try validateEngine(&st, loaded.items);
+    try validateEngine(alloc, &st, loaded.items);
 
     return .{
         .alloc = alloc,
@@ -1319,8 +1409,29 @@ pub fn deserializeEngine(alloc: std.mem.Allocator, bytes: []const u8) Deserializ
 }
 
 /// 復元後の相互参照を検証する（違反は error、panic しない）。
-fn validateEngine(s: *const Store, loaded: []const Loaded) DeserializeError!void {
-    for (loaded) |*l| {
+fn validateEngine(alloc: std.mem.Allocator, s: *const Store, loaded: []const Loaded) DeserializeError!void {
+    // 各関数のコード参照（wasm: module/func、host: レジストリ添字）と型。
+    // FuncInst.type は実行時の引数消費数・結果確保数を決めるため、
+    // 宣言された型や host 実装の署名と食い違うとスタック破壊や panic を招く。
+    for (s.funcs.items) |f| {
+        switch (f.code) {
+            .wasm => |c| {
+                if (c.module >= loaded.len) return error.InvalidModuleIndex;
+                if (c.func >= loaded[c.module].module.funcs.len) return error.InvalidFunctionIndex;
+                const origin_m = &loaded[c.module].module;
+                const ti = origin_m.funcs[c.func];
+                const expected = origin_m.funcType(ti) orelse return error.InvalidTypeIndex;
+                if (!f.type.eql(expected)) return error.InvalidValType;
+            },
+            .host => |h| {
+                if (h >= std.meta.fields(wasi.Fn).len) return error.InvalidHostIndex;
+                const fn_enum: wasi.Fn = @enumFromInt(h);
+                if (!wasi.hostDeclaredTypeCompatible(fn_enum, f.type)) return error.InvalidValType;
+            },
+        }
+    }
+
+    for (loaded, 0..) |*l, loaded_index| {
         const m = &l.module;
         const inst = &l.instance;
 
@@ -1338,6 +1449,13 @@ fn validateEngine(s: *const Store, loaded: []const Loaded) DeserializeError!void
             if (g.start > m.types.len) return error.InvalidTypeIndex;
             if (g.count > m.types.len - g.start) return error.InvalidTypeIndex;
         }
+
+        // 型定義内の型インデックス参照が範囲内。
+        try validateModuleTypeIndices(m.types);
+        // 宣言されたサブタイプ関係の健全性（循環なし・複合型の互換性）。
+        try validateSupertypeGraph(alloc, m.types);
+        // インポート・テーブル・グローバル宣言内の型インデックス参照。
+        try validateModuleDeclarations(m);
 
         // マッピング配列長は「インポート数 + 定義数」と一致する。
         var imported_funcs: usize = 0;
@@ -1370,6 +1488,90 @@ fn validateEngine(s: *const Store, loaded: []const Loaded) DeserializeError!void
         for (inst.data) |a| if (a >= s.datas.items.len) return error.InvalidAddress;
         for (inst.elems) |a| if (a >= s.elems.items.len) return error.InvalidAddress;
 
+        // テーブル要素値がモジュールの宣言した要素型に適合することを確認する。
+        var table_i: usize = 0;
+        for (m.imports) |imp| {
+            switch (imp.desc) {
+                .table => |tt| {
+                    const addr = inst.tables[table_i];
+                    try validateTableInstance(alloc, s, loaded, m.types, tt, s.tables.items[addr], false);
+                    table_i += 1;
+                },
+                else => {},
+            }
+        }
+        for (m.tables) |tt| {
+            const addr = inst.tables[table_i];
+            try validateTableInstance(alloc, s, loaded, m.types, tt, s.tables.items[addr], true);
+            table_i += 1;
+        }
+
+        // メモリのマッピング先インスタンス型が宣言と矛盾しない。
+        var mem_i: usize = 0;
+        for (m.imports) |imp| {
+            switch (imp.desc) {
+                .mem => |mt| {
+                    const addr = inst.mems[mem_i];
+                    try validateMappedMem(mt, s.mems.items[addr], false);
+                    mem_i += 1;
+                },
+                else => {},
+            }
+        }
+        for (m.mems) |mt| {
+            const addr = inst.mems[mem_i];
+            try validateMappedMem(mt, s.mems.items[addr], true);
+            mem_i += 1;
+        }
+
+        // 関数マッピングが宣言順・宣言型に適合する。
+        var map_func_i: usize = 0;
+        for (m.imports) |imp| {
+            switch (imp.desc) {
+                .func => |ti| {
+                    const expected = m.funcType(ti) orelse return error.InvalidTypeIndex;
+                    const fi = s.funcs.items[inst.funcs[map_func_i]];
+                    const origin_types: []const module.SubType = switch (fi.code) {
+                        .wasm => |c| loaded[c.module].module.types,
+                        .host => m.types,
+                    };
+                    if (!try funcTypesEquivalentAcross(alloc, origin_types, fi.type, m.types, expected)) return error.InvalidValType;
+                    map_func_i += 1;
+                },
+                else => {},
+            }
+        }
+        for (m.funcs, 0..) |ti, def_i| {
+            const expected = m.funcType(ti) orelse return error.InvalidTypeIndex;
+            const fi = s.funcs.items[inst.funcs[map_func_i]];
+            switch (fi.code) {
+                .wasm => |c| {
+                    if (c.module != @as(u32, @intCast(loaded_index)) or c.func != @as(u32, @intCast(def_i))) return error.InvalidFunctionIndex;
+                },
+                .host => return error.InvalidFunctionIndex,
+            }
+            if (!fi.type.eql(expected)) return error.InvalidValType;
+            map_func_i += 1;
+        }
+
+        // グローバルマッピングの可変性が宣言と一致する。
+        var map_global_i: usize = 0;
+        for (m.imports) |imp| {
+            switch (imp.desc) {
+                .global => |gt| {
+                    const g = s.globals.items[inst.globals[map_global_i]];
+                    if (g.mutable != gt.mutable) return error.InvalidValType;
+                    map_global_i += 1;
+                },
+                else => {},
+            }
+        }
+        for (m.globals) |gdecl| {
+            const g = s.globals.items[inst.globals[map_global_i]];
+            if (g.mutable != gdecl.type.mutable) return error.InvalidValType;
+            map_global_i += 1;
+        }
+
         // 要素セグメントの funcidx がモジュールの関数インデックス空間内。
         for (inst.elems) |a| {
             for (s.elems.items[a].funcs) |fidx| {
@@ -1386,38 +1588,74 @@ fn validateEngine(s: *const Store, loaded: []const Loaded) DeserializeError!void
         }
     }
 
-    // 各関数のコード参照（wasm: module/func、host: レジストリ添字）。
-    for (s.funcs.items) |f| {
-        switch (f.code) {
-            .wasm => |c| {
-                if (c.module >= loaded.len) return error.InvalidModuleIndex;
-                if (c.func >= loaded[c.module].module.funcs.len) return error.InvalidFunctionIndex;
-            },
-            .host => |h| {
-                if (h >= std.meta.fields(wasi.Fn).len) return error.InvalidHostIndex;
-            },
-        }
-    }
-
     // テーブル要素の関数アドレスが範囲内（externref テーブルは直列化対象外）。
     for (s.tables.items) |t| {
         switch (t.elements) {
             .funcs => |es| for (es) |maybe_addr| {
                 if (maybe_addr) |a| if (a >= s.funcs.items.len) return error.InvalidAddress;
             },
+            .values => |es| for (es) |v| try validateValue(s, v),
             .externs => {},
         }
     }
 
     // グローバルの funcref 値の関数アドレスが範囲内（externref はポインタであり直列化対象外）。
     for (s.globals.items) |g| {
-        switch (g.value) {
-            .funcref => |maybe_addr| if (maybe_addr) |a| {
-                if (a >= s.funcs.items.len) return error.InvalidAddress;
-            },
-            else => {},
+        try validateValue(s, g.value);
+    }
+
+    // GC ヒープの参照先と型が範囲内。
+    for (s.structs.items) |st| try validateHeapType(s, loaded, st.module_idx, st.type_idx, .struct_);
+    for (s.arrays.items) |arr| try validateHeapType(s, loaded, arr.module_idx, arr.type_idx, .array);
+
+    // ヒープオブジェクトの格納値が宣言型（フィールド数・ストレージ型）に適合する。
+    for (s.structs.items) |obj| {
+        const types = loaded[obj.module_idx].module.types;
+        const fields = switch (types[obj.type_idx].composite) {
+            .struct_ => |st| st.fields,
+            else => unreachable,
+        };
+        if (obj.fields.len != fields.len) return error.InvalidValType;
+        for (obj.fields, fields) |fv, fdecl| {
+            try validateValue(s, fv);
+            try validateStorageValue(alloc, s, loaded, types, fdecl.storage, fv);
         }
     }
+    for (s.arrays.items) |obj| {
+        const types = loaded[obj.module_idx].module.types;
+        const field = switch (types[obj.type_idx].composite) {
+            .array => |arr| arr.field,
+            else => unreachable,
+        };
+        for (obj.elements) |ev| {
+            try validateValue(s, ev);
+            try validateStorageValue(alloc, s, loaded, types, field.storage, ev);
+        }
+    }
+
+    // グローバル値がモジュールの宣言型に適合する（インポートは宣言順に並ぶ）。
+    for (loaded) |l| {
+        var gi: usize = 0;
+        for (l.module.imports) |imp| {
+            switch (imp.desc) {
+                .global => |gt| {
+                    const gv = s.globals.items[l.instance.globals[gi]].value;
+                    try validateValueForValType(alloc, s, loaded, l.module.types, gt.val_type, gv);
+                    gi += 1;
+                },
+                else => {},
+            }
+        }
+        for (l.module.globals) |g| {
+            const gv = s.globals.items[l.instance.globals[gi]].value;
+            try validateValueForValType(alloc, s, loaded, l.module.types, g.type.val_type, gv);
+            gi += 1;
+        }
+    }
+
+    // クロスモジュールのインポート元の型（テーブル要素型・グローバル型）が
+    // インポート宣言と型空間を跨いで一致することを確認する。
+    try validateImportedGlobalAndTableTypes(alloc, loaded);
 
     // メモリの不変条件（data.len はページ境界、min <= pages <= max）。
     for (s.mems.items) |m| {
@@ -1439,6 +1677,507 @@ fn validateExtern(s: *const Store, e: instance.Extern) DeserializeError!void {
         .global => |a| if (a >= s.globals.items.len) return error.InvalidAddress,
         .table => |a| if (a >= s.tables.items.len) return error.InvalidAddress,
     }
+}
+
+fn validateValue(s: *const Store, v: Value) DeserializeError!void {
+    switch (v) {
+        .funcref => |maybe_addr| if (maybe_addr) |a| {
+            if (a >= s.funcs.items.len) return error.InvalidAddress;
+        },
+        .struct_ref => |maybe_addr| if (maybe_addr) |a| {
+            if (a >= s.structs.items.len) return error.InvalidAddress;
+        },
+        .array_ref => |maybe_addr| if (maybe_addr) |a| {
+            if (a >= s.arrays.items.len) return error.InvalidAddress;
+        },
+        .externref => return error.InvalidValType,
+        .i31 => {},
+        else => {},
+    }
+}
+
+fn validateHeapTypeIndex(types: []const module.SubType, ht: HeapType) DeserializeError!void {
+    switch (ht) {
+        .type_idx => |ti| if (ti >= types.len) return error.InvalidTypeIndex,
+        else => {},
+    }
+}
+
+fn validateValTypeIndices(types: []const module.SubType, vt: ValType) DeserializeError!void {
+    switch (vt) {
+        .ref => |rt| try validateHeapTypeIndex(types, rt.heap_type),
+        else => {},
+    }
+}
+
+fn validateStorageIndices(types: []const module.SubType, storage: module.StorageType) DeserializeError!void {
+    switch (storage) {
+        .i8, .i16 => {},
+        .val => |vt| try validateValTypeIndices(types, vt),
+    }
+}
+
+fn validateModuleTypeIndices(types: []const module.SubType) DeserializeError!void {
+    for (types) |t| {
+        for (t.supertypes) |sup| {
+            if (sup >= types.len) return error.InvalidTypeIndex;
+        }
+        switch (t.composite) {
+            .func => |ft| {
+                for (ft.params) |vt| try validateValTypeIndices(types, vt);
+                for (ft.results) |vt| try validateValTypeIndices(types, vt);
+            },
+            .struct_ => |st| {
+                for (st.fields) |f| try validateStorageIndices(types, f.storage);
+            },
+            .array => |ar| try validateStorageIndices(types, ar.field.storage),
+        }
+    }
+}
+
+fn validateModuleDeclarations(m: *const Module) DeserializeError!void {
+    for (m.imports) |imp| {
+        switch (imp.desc) {
+            .func => |ti| {
+                if (ti >= m.types.len) return error.InvalidTypeIndex;
+                if (!m.types[ti].isFunc()) return error.InvalidTypeIndex;
+            },
+            .table => |tt| try validateValTypeIndices(m.types, tt.elem_type),
+            .global => |gt| try validateValTypeIndices(m.types, gt.val_type),
+            .mem => {},
+        }
+    }
+    for (m.tables) |tt| try validateValTypeIndices(m.types, tt.elem_type);
+    for (m.globals) |g| try validateValTypeIndices(m.types, g.type.val_type);
+}
+
+const TableElementKind = enum { funcs, externs, values };
+
+fn tableElementKind(types: []const module.SubType, elem_type: ValType) DeserializeError!TableElementKind {
+    return switch (elem_type) {
+        .ref => |rt| switch (rt.heap_type) {
+            .extern_, .noextern => .externs,
+            .func, .nofunc => .funcs,
+            .type_idx => |ti| blk: {
+                if (ti >= types.len) return error.InvalidTypeIndex;
+                break :blk if (std.meta.activeTag(types[ti].composite) == .func) .funcs else .values;
+            },
+            else => .values,
+        },
+        else => return error.InvalidValType,
+    };
+}
+
+fn funcTypesEquivalentAcross(
+    alloc: std.mem.Allocator,
+    a_types: []const module.SubType,
+    a: module.FuncType,
+    b_types: []const module.SubType,
+    b: module.FuncType,
+) DeserializeError!bool {
+    if (!try module.funcTypeSubtypeAcross(alloc, a_types, a, b_types, b)) return false;
+    if (!try module.funcTypeSubtypeAcross(alloc, b_types, b, a_types, a)) return false;
+    return true;
+}
+
+fn valTypesEquivalentAcross(
+    alloc: std.mem.Allocator,
+    a_types: []const module.SubType,
+    a: ValType,
+    b_types: []const module.SubType,
+    b: ValType,
+) DeserializeError!bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .ref => |ra| blk: {
+            const rb = b.ref;
+            if (ra.nullable != rb.nullable) break :blk false;
+            if (!try module.heapTypeSubtypeAcross(alloc, a_types, ra.heap_type, b_types, rb.heap_type)) break :blk false;
+            break :blk try module.heapTypeSubtypeAcross(alloc, b_types, rb.heap_type, a_types, ra.heap_type);
+        },
+        else => a.eql(b),
+    };
+}
+
+const TableOrigin = struct { module_idx: usize, tt: module.TableType };
+const GlobalOrigin = struct { module_idx: usize, gt: module.GlobalType };
+
+fn findDefinedTableOrigin(loaded: []const Loaded, addr: u32) ?TableOrigin {
+    for (loaded, 0..) |l, mi| {
+        var imported: usize = 0;
+        for (l.module.imports) |imp| switch (imp.desc) {
+            .table => imported += 1,
+            else => {},
+        };
+        if (l.instance.tables.len != imported + l.module.tables.len) continue;
+        for (l.module.tables, 0..) |tt, k| {
+            if (l.instance.tables[imported + k] == addr) return .{ .module_idx = mi, .tt = tt };
+        }
+    }
+    return null;
+}
+
+fn findDefinedGlobalOrigin(loaded: []const Loaded, addr: u32) ?GlobalOrigin {
+    for (loaded, 0..) |l, mi| {
+        var imported: usize = 0;
+        for (l.module.imports) |imp| switch (imp.desc) {
+            .global => imported += 1,
+            else => {},
+        };
+        if (l.instance.globals.len != imported + l.module.globals.len) continue;
+        for (l.module.globals, 0..) |g, k| {
+            if (l.instance.globals[imported + k] == addr) return .{ .module_idx = mi, .gt = g.type };
+        }
+    }
+    return null;
+}
+
+/// インポートしたテーブル/グローバルの型を、その Store オブジェクトを定義した
+/// モジュールの型空間と比較する。どちらも型空間が異なり得るため、型インデックスを
+/// 直接比較せず、双方向のサブタイプ（等価性）で判定する。
+fn validateImportedGlobalAndTableTypes(alloc: std.mem.Allocator, loaded: []const Loaded) DeserializeError!void {
+    for (loaded) |l| {
+        var ti: usize = 0;
+        for (l.module.imports) |imp| {
+            switch (imp.desc) {
+                .table => |tt| {
+                    const addr = l.instance.tables[ti];
+                    ti += 1;
+                    const origin = findDefinedTableOrigin(loaded, addr) orelse return error.InvalidValType;
+                    const origin_types = loaded[origin.module_idx].module.types;
+                    if (!try valTypesEquivalentAcross(alloc, origin_types, origin.tt.elem_type, l.module.types, tt.elem_type)) return error.InvalidValType;
+                },
+                else => {},
+            }
+        }
+        var gi: usize = 0;
+        for (l.module.imports) |imp| {
+            switch (imp.desc) {
+                .global => |gt| {
+                    const addr = l.instance.globals[gi];
+                    gi += 1;
+                    const origin = findDefinedGlobalOrigin(loaded, addr) orelse return error.InvalidValType;
+                    if (origin.gt.mutable != gt.mutable) return error.InvalidValType;
+                    const origin_types = loaded[origin.module_idx].module.types;
+                    if (!try valTypesEquivalentAcross(alloc, origin_types, origin.gt.val_type, l.module.types, gt.val_type)) return error.InvalidValType;
+                },
+                else => {},
+            }
+        }
+    }
+}
+
+fn limitsMaxEqual(a: ?u64, b: ?u64) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return a.? == b.?;
+}
+
+/// マッピング先メモリの型（アドレス幅・宣言サイズ上限）がモジュール宣言と
+/// 矛盾しないか。実行時は Store 側の addr_type でアドレスを pop するため、
+/// ここが食い違うと値型の取り違えで panic する。
+fn validateMappedMem(declared: module.MemType, actual: store.MemInst, is_defined: bool) DeserializeError!void {
+    if (actual.type.limits.addr_type != declared.limits.addr_type) return error.InvalidValType;
+    if (is_defined) {
+        if (actual.type.limits.min != declared.limits.min) return error.InvalidAddress;
+        if (!limitsMaxEqual(actual.type.limits.max, declared.limits.max)) return error.InvalidAddress;
+    } else {
+        if (actual.type.limits.min < declared.limits.min) return error.InvalidValType;
+        if (declared.limits.max) |dmax| {
+            const amax = actual.type.limits.max orelse return error.InvalidValType;
+            if (amax > dmax) return error.InvalidValType;
+        }
+    }
+    if (actual.data.len % store.PAGE_SIZE != 0) return error.InvalidAddress;
+    const pages: u64 = @intCast(actual.data.len / store.PAGE_SIZE);
+    if (pages < declared.limits.min) return error.InvalidAddress;
+    if (declared.limits.max) |dmax| {
+        if (pages > dmax) return error.InvalidAddress;
+    }
+}
+
+fn validateTableInstance(
+    alloc: std.mem.Allocator,
+    s: *const Store,
+    loaded: []const Loaded,
+    types: []const module.SubType,
+    declared: module.TableType,
+    t: store.TableInst,
+    is_defined: bool,
+) DeserializeError!void {
+    if (t.type.limits.addr_type != declared.limits.addr_type) return error.InvalidValType;
+    if (is_defined) {
+        if (!t.type.elem_type.eql(declared.elem_type)) return error.InvalidValType;
+        if (t.type.limits.min != declared.limits.min) return error.InvalidValType;
+        if (!limitsMaxEqual(t.type.limits.max, declared.limits.max)) return error.InvalidValType;
+    } else {
+        if (t.type.limits.min < declared.limits.min) return error.InvalidValType;
+        if (declared.limits.max) |dmax| {
+            const tmax = t.type.limits.max orelse return error.InvalidValType;
+            if (tmax > dmax) return error.InvalidValType;
+        }
+    }
+    const tlen: u64 = @intCast(t.len());
+    if (tlen < declared.limits.min) return error.InvalidAddress;
+    if (declared.limits.max) |dmax| {
+        if (tlen > dmax) return error.InvalidAddress;
+    }
+    if (tlen < t.type.limits.min) return error.InvalidAddress;
+    if (t.type.limits.max) |tmax| {
+        if (tlen > tmax) return error.InvalidAddress;
+    }
+    const expected = try tableElementKind(types, declared.elem_type);
+    const actual: TableElementKind = switch (t.elements) {
+        .funcs => .funcs,
+        .externs => .externs,
+        .values => .values,
+    };
+    if (expected != actual) return error.InvalidValType;
+    switch (expected) {
+        // externref テーブルは snapshot に直列化されない。
+        .externs => return error.InvalidValType,
+        .funcs => switch (t.elements) {
+            .funcs => |es| for (es) |maybe_addr| {
+                const v = Value{ .funcref = maybe_addr };
+                try validateValueForValType(alloc, s, loaded, types, declared.elem_type, v);
+            },
+            else => unreachable,
+        },
+        .values => switch (t.elements) {
+            .values => |vs| for (vs) |v| {
+                try validateValueForValType(alloc, s, loaded, types, declared.elem_type, v);
+            },
+            else => unreachable,
+        },
+    }
+}
+
+fn validateSupertypeGraph(alloc: std.mem.Allocator, types: []const module.SubType) DeserializeError!void {
+    for (types, 0..) |t, i| {
+        for (t.supertypes) |sup| {
+            if (sup >= types.len) return error.InvalidTypeIndex;
+            // スーパータイプは自分より前に宣言された型でなければならない。
+            if (sup >= i) return error.InvalidSubtype;
+        }
+    }
+    try checkSupertypeCycles(alloc, types);
+    for (types) |t| {
+        for (t.supertypes) |sup| {
+            const sup_t = types[sup];
+            if (sup_t.final) return error.InvalidSubtype;
+            if (!try compositeDirectSubtype(alloc, types, t.composite, sup_t.composite)) return error.InvalidSubtype;
+        }
+    }
+}
+
+fn checkSupertypeCycles(alloc: std.mem.Allocator, types: []const module.SubType) DeserializeError!void {
+    const state = try alloc.alloc(u8, types.len);
+    defer alloc.free(state);
+    @memset(state, 0);
+    const Frame = struct { idx: usize, next: usize };
+    const stack = try alloc.alloc(Frame, types.len);
+    defer alloc.free(stack);
+    for (0..types.len) |start| {
+        if (state[start] != 0) continue;
+        var sp: usize = 0;
+        stack[sp] = .{ .idx = start, .next = 0 };
+        sp += 1;
+        state[start] = 1;
+        while (sp > 0) {
+            const top = &stack[sp - 1];
+            const sups = types[top.idx].supertypes;
+            if (top.next < sups.len) {
+                const sup = sups[top.next];
+                top.next += 1;
+                if (sup >= types.len) return error.InvalidTypeIndex;
+                if (state[sup] == 1) return error.InvalidSubtype;
+                if (state[sup] == 0) {
+                    state[sup] = 1;
+                    stack[sp] = .{ .idx = sup, .next = 0 };
+                    sp += 1;
+                }
+            } else {
+                state[top.idx] = 2;
+                sp -= 1;
+            }
+        }
+    }
+}
+
+fn storageDirectSubtype(alloc: std.mem.Allocator, types: []const module.SubType, sub: module.StorageType, sup: module.StorageType) DeserializeError!bool {
+    if (std.meta.activeTag(sub) != std.meta.activeTag(sup)) return false;
+    return switch (sup) {
+        .i8, .i16 => true,
+        .val => |sup_v| module.valTypeSubtype(alloc, types, sub.val, sup_v),
+    };
+}
+
+fn storageDirectEqual(alloc: std.mem.Allocator, types: []const module.SubType, a: module.StorageType, b: module.StorageType) DeserializeError!bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .i8, .i16 => true,
+        .val => |av| blk: {
+            if (!try module.valTypeSubtype(alloc, types, av, b.val)) break :blk false;
+            break :blk try module.valTypeSubtype(alloc, types, b.val, av);
+        },
+    };
+}
+
+fn fieldDirectSubtype(alloc: std.mem.Allocator, types: []const module.SubType, sub: module.FieldType, sup: module.FieldType) DeserializeError!bool {
+    if (sub.mutable != sup.mutable) return false;
+    if (sub.mutable) return storageDirectEqual(alloc, types, sub.storage, sup.storage);
+    return storageDirectSubtype(alloc, types, sub.storage, sup.storage);
+}
+
+fn compositeDirectSubtype(alloc: std.mem.Allocator, types: []const module.SubType, sub: module.CompositeType, sup: module.CompositeType) DeserializeError!bool {
+    if (std.meta.activeTag(sub) != std.meta.activeTag(sup)) return false;
+    switch (sup) {
+        .func => |base_f| {
+            const sub_f = sub.func;
+            if (sub_f.params.len != base_f.params.len or sub_f.results.len != base_f.results.len) return false;
+            for (base_f.params, sub_f.params) |p_sup, p_sub| {
+                if (!try module.valTypeSubtype(alloc, types, p_sup, p_sub)) return false;
+            }
+            for (sub_f.results, base_f.results) |r_sub, r_sup| {
+                if (!try module.valTypeSubtype(alloc, types, r_sub, r_sup)) return false;
+            }
+            return true;
+        },
+        .struct_ => |base_s| {
+            const sub_s = sub.struct_;
+            if (sub_s.fields.len < base_s.fields.len) return false;
+            for (0..base_s.fields.len) |i| {
+                if (!try fieldDirectSubtype(alloc, types, sub_s.fields[i], base_s.fields[i])) return false;
+            }
+            return true;
+        },
+        .array => |base_a| return fieldDirectSubtype(alloc, types, sub.array.field, base_a.field),
+    }
+}
+
+fn isNullRefValue(v: Value) bool {
+    return switch (v) {
+        .funcref => |a| a == null,
+        .externref => |p| p == null,
+        .struct_ref => |a| a == null,
+        .array_ref => |a| a == null,
+        else => false,
+    };
+}
+
+fn validateValueForValType(
+    alloc: std.mem.Allocator,
+    s: *const Store,
+    loaded: []const Loaded,
+    types: []const module.SubType,
+    vt: ValType,
+    v: Value,
+) DeserializeError!void {
+    switch (vt) {
+        .i32 => if (std.meta.activeTag(v) != .i32) return error.InvalidValType,
+        .i64 => if (std.meta.activeTag(v) != .i64) return error.InvalidValType,
+        .f32 => if (std.meta.activeTag(v) != .f32) return error.InvalidValType,
+        .f64 => if (std.meta.activeTag(v) != .f64) return error.InvalidValType,
+        .v128 => if (std.meta.activeTag(v) != .v128) return error.InvalidValType,
+        .ref => |rt| {
+            try validateHeapTypeIndex(types, rt.heap_type);
+            if (isNullRefValue(v)) {
+                if (!rt.nullable) return error.InvalidValType;
+                return;
+            }
+            switch (v) {
+                .funcref => |maybe_addr| {
+                    const a = maybe_addr orelse return error.InvalidValType;
+                    if (a >= s.funcs.items.len) return error.InvalidAddress;
+                    switch (rt.heap_type) {
+                        .func => {},
+                        .type_idx => |ti| {
+                            const decl = types[ti];
+                            const ft = switch (decl.composite) {
+                                .func => |f| f,
+                                else => return error.InvalidValType,
+                            };
+                            const f = s.funcs.items[a];
+                            const callee_types: []const module.SubType = switch (f.code) {
+                                .wasm => |c| if (c.module < loaded.len) loaded[c.module].module.types else return error.InvalidModuleIndex,
+                                .host => types,
+                            };
+                            if (!try module.funcTypeSubtypeAcross(alloc, callee_types, f.type, types, ft)) {
+                                return error.InvalidValType;
+                            }
+                        },
+                        else => return error.InvalidValType,
+                    }
+                },
+                .struct_ref => |maybe_addr| {
+                    const a = maybe_addr orelse return error.InvalidValType;
+                    if (a >= s.structs.items.len) return error.InvalidAddress;
+                    const obj = s.structs.items[a];
+                    if (obj.module_idx >= loaded.len) return error.InvalidModuleIndex;
+                    const obj_types = loaded[obj.module_idx].module.types;
+                    if (obj.type_idx >= obj_types.len) return error.InvalidTypeIndex;
+                    if (std.meta.activeTag(obj_types[obj.type_idx].composite) != .struct_) return error.InvalidTypeIndex;
+                    const obj_ht = HeapType{ .type_idx = obj.type_idx };
+                    if (!try module.heapTypeSubtypeAcross(alloc, obj_types, obj_ht, types, rt.heap_type)) {
+                        return error.InvalidValType;
+                    }
+                },
+                .array_ref => |maybe_addr| {
+                    const a = maybe_addr orelse return error.InvalidValType;
+                    if (a >= s.arrays.items.len) return error.InvalidAddress;
+                    const obj = s.arrays.items[a];
+                    if (obj.module_idx >= loaded.len) return error.InvalidModuleIndex;
+                    const obj_types = loaded[obj.module_idx].module.types;
+                    if (obj.type_idx >= obj_types.len) return error.InvalidTypeIndex;
+                    if (std.meta.activeTag(obj_types[obj.type_idx].composite) != .array) return error.InvalidTypeIndex;
+                    const obj_ht = HeapType{ .type_idx = obj.type_idx };
+                    if (!try module.heapTypeSubtypeAcross(alloc, obj_types, obj_ht, types, rt.heap_type)) {
+                        return error.InvalidValType;
+                    }
+                },
+                .i31 => {
+                    if (!try module.heapTypeSubtypeAcross(alloc, types, .i31, types, rt.heap_type)) {
+                        return error.InvalidValType;
+                    }
+                },
+                else => return error.InvalidValType,
+            }
+        },
+    }
+}
+
+fn validateStorageValue(
+    alloc: std.mem.Allocator,
+    s: *const Store,
+    loaded: []const Loaded,
+    types: []const module.SubType,
+    storage: module.StorageType,
+    v: Value,
+) DeserializeError!void {
+    switch (storage) {
+        .i8 => switch (v) {
+            .i32 => |x| if (x < 0 or x > 0xFF) return error.InvalidValType,
+            else => return error.InvalidValType,
+        },
+        .i16 => switch (v) {
+            .i32 => |x| if (x < 0 or x > 0xFFFF) return error.InvalidValType,
+            else => return error.InvalidValType,
+        },
+        .val => |vt| try validateValueForValType(alloc, s, loaded, types, vt, v),
+    }
+}
+
+fn validateHeapType(
+    s: *const Store,
+    loaded: []const Loaded,
+    module_idx: u32,
+    type_idx: u32,
+    comptime tag: std.meta.Tag(module.CompositeType),
+) DeserializeError!void {
+    _ = s;
+    if (module_idx >= loaded.len) return error.InvalidModuleIndex;
+    const types = loaded[module_idx].module.types;
+    if (type_idx >= types.len) return error.InvalidTypeIndex;
+    if (std.meta.activeTag(types[type_idx].composite) != tag) return error.InvalidTypeIndex;
 }
 
 // ---- テスト ---------------------------------------------------------------
@@ -1654,7 +2393,9 @@ test "deserialize rejects trailing data inside payload" {
     var payload = std.ArrayList(u8).empty;
     defer payload.deinit(testing.allocator);
     var pw = Writer{ .alloc = testing.allocator, .list = &payload };
-    // 空の store body（6 リストとも長さ 0）+ 余分な 1 バイト。
+    // 空の store body（8 リストとも長さ 0）+ 余分な 1 バイト。
+    try pw.int(u32, 0);
+    try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
@@ -1701,10 +2442,12 @@ test "unknown TLV section is skipped" {
     try w.int(u32, @intCast(header.items.len));
     try w.bytes(header.items);
 
-    // 空の Store（6 リストとも長さ 0）。
+    // 空の Store（8 リストとも長さ 0）。
     var payload = std.ArrayList(u8).empty;
     defer payload.deinit(testing.allocator);
     var pw = Writer{ .alloc = testing.allocator, .list = &payload };
+    try pw.int(u32, 0);
+    try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
@@ -1807,6 +2550,32 @@ test "roundtrip store preserves typed references" {
     try testing.expect(d.tables.items[0].type.elem_type.eql(elem_type));
 }
 
+test "roundtrip store preserves GC table values" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const fields = [_]Value{.{ .i32 = 7 }};
+    const struct_addr = try s.allocateStruct(0, 0, &fields);
+    const module_types = [_]module.SubType{.{ .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i32 }, .mutable = false }} } } }};
+    const table_type = module.TableType{
+        .elem_type = .{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 0 } } },
+        .limits = .{ .min = 2, .max = null },
+    };
+    const t = try s.allocateTableInModule(table_type, &module_types);
+    s.table(t).elements.values[0] = .{ .struct_ref = struct_addr };
+
+    const bytes = try serializeStore(testing.allocator, &s);
+    defer testing.allocator.free(bytes);
+    var d = try deserializeStore(testing.allocator, bytes);
+    defer d.deinit();
+
+    try testing.expect(d.tables.items[0].elements == .values);
+    try testing.expectEqual(@as(usize, 2), d.tables.items[0].elements.values.len);
+    try testing.expectEqual(Value{ .struct_ref = struct_addr }, d.tables.items[0].elements.values[0]);
+    try testing.expectEqual(Value{ .funcref = null }, d.tables.items[0].elements.values[1]);
+    try testing.expectEqual(Value{ .i32 = 7 }, d.structs.items[0].fields[0]);
+}
+
 test "module body roundtrip preserves rec groups and typed references" {
     const ref_idx = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
     const types = [_]module.SubType{
@@ -1857,7 +2626,7 @@ test "module body roundtrip preserves rec groups and typed references" {
 }
 
 test "readValue rejects invalid tag" {
-    var r = Reader{ .bytes = &.{7} };
+    var r = Reader{ .bytes = &.{10} };
     try testing.expectError(error.InvalidValType, readValue(&r));
 }
 
@@ -1880,7 +2649,7 @@ fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded:
     errdefer s.deinit();
 
     _ = try s.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
-    _ = try s.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{} }, .code = .{ .host = 0 } });
+    _ = try s.allocateFunc(.{ .type = .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} }, .code = .{ .host = 0 } });
     _ = try s.allocateMem(.{ .limits = .{ .min = 1, .max = null } });
     _ = try s.allocateGlobal(.{ .value = .{ .i32 = 42 }, .mutable = true });
     _ = try s.allocateTable(.{ .elem_type = .funcref, .limits = .{ .min = 1, .max = null } });
@@ -2050,17 +2819,113 @@ test "validateEngine rejects out-of-range code references" {
     defer sample.store.deinit();
 
     const loaded = [_]Loaded{sample.loaded};
-    try validateEngine(&sample.store, &loaded);
+    try validateEngine(testing.allocator, &sample.store, &loaded);
 
     sample.store.funcs.items[0].code = .{ .wasm = .{ .module = 1, .func = 0 } };
-    try testing.expectError(error.InvalidModuleIndex, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidModuleIndex, validateEngine(testing.allocator, &sample.store, &loaded));
 
     sample.store.funcs.items[0].code = .{ .wasm = .{ .module = 0, .func = 1 } };
-    try testing.expectError(error.InvalidFunctionIndex, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidFunctionIndex, validateEngine(testing.allocator, &sample.store, &loaded));
     sample.store.funcs.items[0].code = .{ .wasm = .{ .module = 0, .func = 0 } };
 
     sample.store.funcs.items[1].code = .{ .host = std.math.maxInt(u32) };
-    try testing.expectError(error.InvalidHostIndex, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidHostIndex, validateEngine(testing.allocator, &sample.store, &loaded));
+}
+
+test "validateEngine rejects values that violate declared storage and global types" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var loaded = [_]Loaded{sample.loaded};
+    const a = sample.loaded.arena.allocator();
+    const types = try a.alloc(module.SubType, 3);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } };
+    types[1] = .{ .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i32 }, .mutable = false }} } } };
+    types[2] = .{ .composite = .{ .array = .{ .field = .{ .storage = .i8, .mutable = true } } } };
+    loaded[0].module.types = types;
+
+    const fields = [_]Value{.{ .i32 = 5 }};
+    const s_addr = try sample.store.allocateStruct(0, 1, &fields);
+    const elems = [_]Value{.{ .i32 = 200 }};
+    _ = try sample.store.allocateArray(0, 2, &elems);
+    try validateEngine(testing.allocator, &sample.store, &loaded);
+
+    // struct フィールドの型不一致。
+    sample.store.structs.items[s_addr].fields[0] = .{ .i64 = 5 };
+    try testing.expectError(error.InvalidValType, validateEngine(testing.allocator, &sample.store, &loaded));
+    sample.store.structs.items[s_addr].fields[0] = .{ .i32 = 5 };
+
+    // array の i8 フィールド範囲外。
+    sample.store.arrays.items[0].elements[0] = .{ .i32 = 300 };
+    try testing.expectError(error.InvalidValType, validateEngine(testing.allocator, &sample.store, &loaded));
+    sample.store.arrays.items[0].elements[0] = .{ .i32 = 200 };
+
+    // グローバル値の宣言型不一致。
+    sample.store.globals.items[0].value = .{ .i64 = 1 };
+    try testing.expectError(error.InvalidValType, validateEngine(testing.allocator, &sample.store, &loaded));
+}
+
+test "validateEngine rejects table values that violate declared element types" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var loaded = [_]Loaded{sample.loaded};
+    const a = sample.loaded.arena.allocator();
+    const types = try a.alloc(module.SubType, 3);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } };
+    types[1] = .{ .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i32 }, .mutable = false }} } } };
+    types[2] = .{ .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i64 }, .mutable = false }} } } };
+    loaded[0].module.types = types;
+
+    const table_type = module.TableType{
+        .elem_type = .{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } },
+        .limits = .{ .min = 1, .max = null },
+    };
+    const declared_tables = try a.alloc(module.TableType, 1);
+    declared_tables[0] = table_type;
+    loaded[0].module.tables = declared_tables;
+    const table_addr = try sample.store.allocateTableInModule(table_type, types);
+    const new_tables = try alloc.alloc(u32, 1);
+    new_tables[0] = table_addr;
+    alloc.free(sample.loaded.instance.tables);
+    sample.loaded.instance.tables = new_tables;
+    loaded[0].instance.tables = new_tables;
+
+    try validateEngine(alloc, &sample.store, &loaded);
+
+    // 宣言型 S0 (struct i32) のテーブルに S1 (struct i64) の参照を入れる。
+    const fields = [_]Value{.{ .i64 = 5 }};
+    const s1 = try sample.store.allocateStruct(0, 2, &fields);
+    sample.store.tables.items[table_addr].elements.values[0] = .{ .struct_ref = s1 };
+    try testing.expectError(error.InvalidValType, validateEngine(alloc, &sample.store, &loaded));
+}
+
+test "validateEngine rejects invalid subtype declarations" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var loaded = [_]Loaded{sample.loaded};
+    const a = sample.loaded.arena.allocator();
+    const types = try a.alloc(module.SubType, 3);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } };
+    types[1] = .{ .final = false, .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i32 }, .mutable = false }} } } };
+    // 自己スーパータイプ（循環）。
+    types[2] = .{ .final = false, .supertypes = &.{2}, .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i32 }, .mutable = false }} } } };
+    loaded[0].module.types = types;
+    try testing.expectError(error.InvalidSubtype, validateEngine(alloc, &sample.store, &loaded));
+
+    // フィールド型が合わないスーパータイプ宣言。
+    types[2] = .{ .final = true, .supertypes = &.{1}, .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i64 }, .mutable = false }} } } };
+    try testing.expectError(error.InvalidSubtype, validateEngine(alloc, &sample.store, &loaded));
 }
 
 test "validateEngine rejects invalid addresses and counts" {
@@ -2074,23 +2939,23 @@ test "validateEngine rejects invalid addresses and counts" {
 
     // start のアドレスが範囲外。
     loaded[0].instance.start = std.math.maxInt(u32);
-    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidAddress, validateEngine(testing.allocator, &sample.store, &loaded));
     loaded[0].instance.start = null;
 
     // マッピング配列長の不一致（funcs を空に）。
     const orig_funcs = loaded[0].instance.funcs;
     loaded[0].instance.funcs = &.{};
-    try testing.expectError(error.InvalidMappingLength, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidMappingLength, validateEngine(testing.allocator, &sample.store, &loaded));
     loaded[0].instance.funcs = orig_funcs;
 
     // 定義関数の型インデックスが範囲外。
     loaded[0].module.funcs = &[_]u32{1};
-    try testing.expectError(error.InvalidTypeIndex, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidTypeIndex, validateEngine(testing.allocator, &sample.store, &loaded));
     loaded[0].module.funcs = &[_]u32{0};
 
     // bodies と funcs の個数不一致。
     loaded[0].module.bodies = &.{};
-    try testing.expectError(error.InvalidBodiesCount, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidBodiesCount, validateEngine(testing.allocator, &sample.store, &loaded));
 }
 
 test "validateEngine rejects out-of-range mapping values, table elements, and memory invariants" {
@@ -2104,34 +2969,86 @@ test "validateEngine rejects out-of-range mapping values, table elements, and me
 
     // マッピング配列の値（Store アドレス）が範囲外。
     loaded[0].instance.funcs = &[_]u32{std.math.maxInt(u32)};
-    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidAddress, validateEngine(testing.allocator, &sample.store, &loaded));
     loaded[0].instance.funcs = &[_]u32{0};
 
     loaded[0].instance.mems = &[_]u32{std.math.maxInt(u32)};
-    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidAddress, validateEngine(testing.allocator, &sample.store, &loaded));
     loaded[0].instance.mems = &[_]u32{0};
 
     loaded[0].instance.globals = &[_]u32{std.math.maxInt(u32)};
-    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidAddress, validateEngine(testing.allocator, &sample.store, &loaded));
     loaded[0].instance.globals = &[_]u32{0};
 
     loaded[0].instance.tables = &[_]u32{std.math.maxInt(u32)};
-    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidAddress, validateEngine(testing.allocator, &sample.store, &loaded));
     loaded[0].instance.tables = &[_]u32{0};
 
     // テーブル要素の関数アドレスが範囲外。
     sample.store.tables.items[0].elements.funcs[0] = std.math.maxInt(u32);
-    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidAddress, validateEngine(testing.allocator, &sample.store, &loaded));
     sample.store.tables.items[0].elements.funcs[0] = null;
 
     // メモリ不変条件の破れ（min と data.len の不一致）。
     sample.store.mems.items[0].type.limits.min = 2;
-    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidAddress, validateEngine(testing.allocator, &sample.store, &loaded));
     sample.store.mems.items[0].type.limits.min = 1;
 
     // メモリ不変条件の破れ（min > max）。
     sample.store.mems.items[0].type.limits.max = 0;
-    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidAddress, validateEngine(testing.allocator, &sample.store, &loaded));
+}
+
+test "validateEngine rejects function instances with mismatched types" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var loaded = [_]Loaded{sample.loaded};
+
+    // wasm 関数: 宣言型 ()->i32 と FuncInst.type が食い違う。
+    const orig_wasm_type = sample.store.funcs.items[0].type;
+    sample.store.funcs.items[0].type = .{ .params = &.{}, .results = &.{} };
+    try testing.expectError(error.InvalidValType, validateEngine(testing.allocator, &sample.store, &loaded));
+    sample.store.funcs.items[0].type = orig_wasm_type;
+
+    // host 関数: WASI args_get の署名と食い違う（結果 0 個）。
+    const orig_host_type = sample.store.funcs.items[1].type;
+    sample.store.funcs.items[1].type = .{ .params = &.{}, .results = &.{} };
+    try testing.expectError(error.InvalidValType, validateEngine(testing.allocator, &sample.store, &loaded));
+    sample.store.funcs.items[1].type = orig_host_type;
+
+    // 正常な状態には戻っている。
+    try validateEngine(testing.allocator, &sample.store, &loaded);
+}
+
+test "validateEngine rejects mapped memory and table type mismatches" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var loaded = [_]Loaded{sample.loaded};
+
+    // 宣言は i32 memory なのに Store 側が i64 アドレス。
+    sample.store.mems.items[0].type.limits.addr_type = .i64;
+    try testing.expectError(error.InvalidValType, validateEngine(testing.allocator, &sample.store, &loaded));
+    sample.store.mems.items[0].type.limits.addr_type = .i32;
+
+    // 宣言は i32 table なのに Store 側が i64 アドレス。
+    sample.store.tables.items[0].type.limits.addr_type = .i64;
+    try testing.expectError(error.InvalidValType, validateEngine(testing.allocator, &sample.store, &loaded));
+    sample.store.tables.items[0].type.limits.addr_type = .i32;
+
+    // 定義テーブルの要素型が宣言と食い違う。
+    sample.store.tables.items[0].type.elem_type = .externref;
+    try testing.expectError(error.InvalidValType, validateEngine(testing.allocator, &sample.store, &loaded));
+    sample.store.tables.items[0].type.elem_type = .funcref;
+
+    try validateEngine(testing.allocator, &sample.store, &loaded);
 }
 
 test "validateEngine accepts a grown memory" {
@@ -2144,7 +3061,7 @@ test "validateEngine accepts a grown memory" {
     const loaded = [_]Loaded{sample.loaded};
     // memory.grow 後は data.len > min * PAGE_SIZE となる。これは合法。
     _ = try sample.store.growMem(0, 1);
-    try validateEngine(&sample.store, &loaded);
+    try validateEngine(testing.allocator, &sample.store, &loaded);
 }
 
 test "validateEngine rejects non-function type index and invalid rec groups" {
@@ -2160,17 +3077,17 @@ test "validateEngine rejects non-function type index and invalid rec groups" {
     // 定義関数の型インデックスが struct 型を指す。
     const struct_types = [_]module.SubType{.{ .composite = .{ .struct_ = .{ .fields = &.{} } } }};
     loaded[0].module.types = &struct_types;
-    try testing.expectError(error.InvalidTypeIndex, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidTypeIndex, validateEngine(testing.allocator, &sample.store, &loaded));
     loaded[0].module.types = orig_types;
 
     // 再帰グループの範囲が types.len を超える。
     const bad_start = [_]module.RecGroup{.{ .start = 1, .count = 1 }};
     loaded[0].module.rec_groups = &bad_start;
-    try testing.expectError(error.InvalidTypeIndex, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidTypeIndex, validateEngine(testing.allocator, &sample.store, &loaded));
 
     const bad_count = [_]module.RecGroup{.{ .start = 0, .count = 2 }};
     loaded[0].module.rec_groups = &bad_count;
-    try testing.expectError(error.InvalidTypeIndex, validateEngine(&sample.store, &loaded));
+    try testing.expectError(error.InvalidTypeIndex, validateEngine(testing.allocator, &sample.store, &loaded));
 }
 
 test "validateExtern rejects out-of-range addresses" {
@@ -2238,4 +3155,134 @@ fn emptySnapshot() ![]u8 {
     var es = Store.init(testing.allocator);
     defer es.deinit();
     return serializeStore(testing.allocator, &es);
+}
+
+test "roundtrip preserves GC heap values" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const fields = [_]Value{ .{ .i32 = 7 }, .{ .i31 = 0x12345 } };
+    _ = try s.allocateStruct(0, 1, &fields);
+    const elements = [_]Value{ .{ .struct_ref = 0 }, .{ .array_ref = null } };
+    _ = try s.allocateArray(0, 2, &elements);
+    _ = try s.allocateGlobal(.{ .value = .{ .i31 = 42 }, .mutable = true });
+
+    const bytes = try serializeStore(testing.allocator, &s);
+    defer testing.allocator.free(bytes);
+
+    var d = try deserializeStore(testing.allocator, bytes);
+    defer d.deinit();
+
+    try testing.expectEqual(@as(usize, 1), d.structs.items.len);
+    try testing.expectEqual(@as(usize, 1), d.arrays.items.len);
+    try testing.expectEqual(@as(u32, 0), d.structs.items[0].module_idx);
+    try testing.expectEqual(@as(u32, 1), d.structs.items[0].type_idx);
+    try testing.expectEqual(@as(usize, 2), d.structs.items[0].fields.len);
+    try testing.expect(d.structs.items[0].fields[0].eql(fields[0]));
+    try testing.expect(d.structs.items[0].fields[1].eql(fields[1]));
+    try testing.expectEqual(@as(usize, 2), d.arrays.items[0].elements.len);
+    try testing.expect(d.arrays.items[0].elements[0].eql(elements[0]));
+    try testing.expect(d.arrays.items[0].elements[1].eql(elements[1]));
+    try testing.expect(d.globals.items[0].value.eql(.{ .i31 = 42 }));
+}
+
+test "validateImportedGlobalAndTableTypes rejects cross-module type mismatches" {
+    const alloc = testing.allocator;
+    var loaded = [_]Loaded{
+        .{ .arena = std.heap.ArenaAllocator.init(alloc), .module = undefined, .instance = undefined },
+        .{ .arena = std.heap.ArenaAllocator.init(alloc), .module = undefined, .instance = undefined },
+    };
+    defer loaded[1].arena.deinit();
+    defer loaded[0].arena.deinit();
+    const a0 = loaded[0].arena.allocator();
+    const a1 = loaded[1].arena.allocator();
+
+    const types0 = try a0.alloc(module.SubType, 1);
+    types0[0] = .{ .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i32 }, .mutable = false }} } } };
+
+    const types1 = try a1.alloc(module.SubType, 2);
+    types1[0] = .{ .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i32 }, .mutable = false }} } } };
+    types1[1] = .{ .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = .i64 }, .mutable = false }} } } };
+
+    const ref0 = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 0 } } };
+    const ref1 = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    const table0 = module.TableType{ .elem_type = ref0, .limits = .{ .min = 1, .max = null } };
+    const tables0 = try a0.alloc(module.TableType, 1);
+    tables0[0] = table0;
+    const globals0 = try a0.alloc(module.Global, 1);
+    globals0[0] = .{ .type = .{ .val_type = ref0, .mutable = true }, .init = &.{} };
+    const itables0 = try a0.alloc(u32, 1);
+    itables0[0] = 0;
+    const iglobals0 = try a0.alloc(u32, 1);
+    iglobals0[0] = 0;
+    loaded[0].module = .{
+        .types = types0,
+        .imports = &.{},
+        .funcs = &.{},
+        .tables = tables0,
+        .mems = &.{},
+        .globals = globals0,
+        .exports = &.{},
+        .start = null,
+        .bodies = &.{},
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+    loaded[0].instance = .{
+        .funcs = &.{},
+        .mems = &.{},
+        .globals = iglobals0,
+        .tables = itables0,
+        .data = &.{},
+        .elems = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+
+    const imports1 = try a1.alloc(module.Import, 2);
+    imports1[0] = .{ .module = "m", .name = "t", .desc = .{ .table = table0 } };
+    imports1[1] = .{ .module = "m", .name = "g", .desc = .{ .global = .{ .val_type = ref1, .mutable = true } } };
+    const itables1 = try a1.alloc(u32, 1);
+    itables1[0] = 0;
+    const iglobals1 = try a1.alloc(u32, 1);
+    iglobals1[0] = 0;
+    loaded[1].module = .{
+        .types = types1,
+        .imports = imports1,
+        .funcs = &.{},
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = &.{},
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+    loaded[1].instance = .{
+        .funcs = &.{},
+        .mems = &.{},
+        .globals = iglobals1,
+        .tables = itables1,
+        .data = &.{},
+        .elems = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+
+    // グローバル型が型空間を跨いで不一致。
+    try testing.expectError(error.InvalidValType, validateImportedGlobalAndTableTypes(alloc, &loaded));
+    imports1[1].desc = .{ .global = .{ .val_type = ref0, .mutable = true } };
+    try validateImportedGlobalAndTableTypes(alloc, &loaded);
+
+    // 可変性の不一致。
+    imports1[1].desc = .{ .global = .{ .val_type = ref0, .mutable = false } };
+    try testing.expectError(error.InvalidValType, validateImportedGlobalAndTableTypes(alloc, &loaded));
+    imports1[1].desc = .{ .global = .{ .val_type = ref0, .mutable = true } };
+
+    // テーブル要素型が型空間を跨いで不一致。
+    imports1[0].desc = .{ .table = .{ .elem_type = ref1, .limits = .{ .min = 1, .max = null } } };
+    try testing.expectError(error.InvalidValType, validateImportedGlobalAndTableTypes(alloc, &loaded));
 }

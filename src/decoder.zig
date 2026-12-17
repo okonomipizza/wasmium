@@ -480,6 +480,19 @@ pub const Decoder = struct {
                 0x7C, 0x7D, 0x7E => {}, // i64.add/sub/mul（extended const）
                 0xD0 => _ = try value.readHeapType(sr), // ref.null (heaptype)
                 0xD2 => _ = try sr.readUleb32(), // ref.func
+                0xFB => { // GC const 演算
+                    const sub = try sr.readUleb32();
+                    switch (sub) {
+                        0x00, 0x01 => _ = try sr.readUleb32(), // struct.new / struct.new_default
+                        0x06, 0x07 => _ = try sr.readUleb32(), // array.new / array.new_default
+                        0x08 => { // array.new_fixed
+                            _ = try sr.readUleb32();
+                            _ = try sr.readUleb32();
+                        },
+                        0x1A, 0x1B, 0x1C => {}, // any/extern convert, ref.i31
+                        else => return error.InvalidConstExpr,
+                    }
+                },
                 0xFD => { // v128.const（サブオペコード 0x0C + 16 バイト）
                     const sub = try sr.readUleb32();
                     if (sub != 0x0C) return error.InvalidConstExpr;

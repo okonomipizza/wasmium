@@ -19,6 +19,10 @@ pub const GlobalAddr = u32;
 pub const TableAddr = u32;
 pub const DataAddr = u32;
 pub const ElemAddr = u32;
+pub const StructAddr = u32;
+pub const ArrayAddr = u32;
+
+const TableElementsKind = enum { funcs, externs, values };
 
 /// wasm のメモリページサイズ（64 KiB）。
 pub const PAGE_SIZE: u64 = 65536;
@@ -69,8 +73,22 @@ pub const ElemInst = struct {
     dropped: bool,
 };
 
-/// テーブルインスタンス。`type.elem_type` に応じて funcref / externref の
-/// どちらかの要素列を保持する（テーブルは単一の要素型に固定される）。
+/// GC struct インスタンス。型は `module_idx` の型空間の `type_idx` で表す。
+pub const StructInst = struct {
+    module_idx: u32,
+    type_idx: u32,
+    fields: []Value,
+};
+
+/// GC array インスタンス。
+pub const ArrayInst = struct {
+    module_idx: u32,
+    type_idx: u32,
+    elements: []Value,
+};
+
+/// テーブルインスタンス。`type.elem_type` に応じて funcref / externref /
+/// GC 参照の要素列を保持する（テーブルは単一の要素型に固定される）。
 pub const TableInst = struct {
     type: TableType,
     elements: Elements,
@@ -80,12 +98,15 @@ pub const TableInst = struct {
         funcs: []?FuncAddr,
         /// externref テーブル: ホスト不透明参照（null は ref.null）。
         externs: []?*anyopaque,
+        /// GC 参照テーブル: 任意の GC 値を保持する（null は funcref=null 表現）。
+        values: []Value,
     };
 
     pub fn len(self: *const TableInst) usize {
         return switch (self.elements) {
             .funcs => |e| e.len,
             .externs => |e| e.len,
+            .values => |e| e.len,
         };
     }
 };
@@ -94,6 +115,7 @@ fn freeTableElements(alloc: std.mem.Allocator, e: TableInst.Elements) void {
     switch (e) {
         .funcs => |f| alloc.free(f),
         .externs => |x| alloc.free(x),
+        .values => |v| alloc.free(v),
     }
 }
 
@@ -114,6 +136,12 @@ pub const Store = struct {
     tables: std.ArrayList(TableInst),
     datas: std.ArrayList(DataInst),
     elems: std.ArrayList(ElemInst),
+    structs: std.ArrayList(StructInst),
+    arrays: std.ArrayList(ArrayInst),
+    /// `extern.convert_any` で作った externref から元の anyref を復元するための
+    /// ボックス列。ホストの externref と区別するため、ポインタはこの列の
+    /// 要素アドレスを使う。
+    extern_boxes: std.ArrayList(*Value),
 
     /// デシリアライズ（snapshot 復元）で生成した `FuncInst.type` の
     /// params/results を所有するための arena。通常運用では未使用
@@ -130,6 +158,9 @@ pub const Store = struct {
             .tables = .empty,
             .datas = .empty,
             .elems = .empty,
+            .structs = .empty,
+            .arrays = .empty,
+            .extern_boxes = .empty,
             .type_arena = std.heap.ArenaAllocator.init(alloc),
         };
     }
@@ -148,12 +179,24 @@ pub const Store = struct {
         for (self.elems.items) |e| {
             self.alloc.free(e.funcs);
         }
+        for (self.structs.items) |s| {
+            self.alloc.free(s.fields);
+        }
+        for (self.arrays.items) |a| {
+            self.alloc.free(a.elements);
+        }
+        for (self.extern_boxes.items) |b| {
+            self.alloc.destroy(b);
+        }
         self.mems.deinit(self.alloc);
         self.funcs.deinit(self.alloc);
         self.globals.deinit(self.alloc);
         self.tables.deinit(self.alloc);
         self.datas.deinit(self.alloc);
         self.elems.deinit(self.alloc);
+        self.structs.deinit(self.alloc);
+        self.arrays.deinit(self.alloc);
+        self.extern_boxes.deinit(self.alloc);
         self.type_arena.deinit();
     }
 
@@ -182,24 +225,59 @@ pub const Store = struct {
 
     /// テーブルインスタンスを追加し、そのアドレスを返す。
     /// 最小サイズぶんの null 要素を確保する。
-    pub fn allocateTable(self: *Store, table_type: TableType) std.mem.Allocator.Error!TableAddr {
-        const min: usize = @intCast(table_type.limits.min);
-        const elements = switch (table_type.elem_type) {
+    /// テーブル要素列の表現種別を要素型から決める。
+    /// 具象型インデックスが func か GC 型かはモジュールの型空間を渡されたときだけ判定できる。
+    fn tableElementsKind(elem_type: module.ValType, types: ?[]const module.SubType) TableElementsKind {
+        return switch (elem_type) {
             .ref => |rt| switch (rt.heap_type) {
-                .extern_, .noextern => blk: {
-                    const e = try self.alloc.alloc(?*anyopaque, min);
-                    @memset(e, null);
-                    break :blk TableInst.Elements{ .externs = e };
+                .extern_, .noextern => .externs,
+                .func, .nofunc => .funcs,
+                .type_idx => |ti| blk: {
+                    if (types) |ts| {
+                        if (ti < ts.len and std.meta.activeTag(ts[ti].composite) != .func) break :blk .values;
+                    }
+                    break :blk .funcs;
                 },
-                // func / nofunc / 型インデックス参照など func 系は関数アドレス列で保持する
-                // （型付き参照の実行時表現は将来の GC 実装で拡張）。
-                else => blk: {
-                    const e = try self.alloc.alloc(?FuncAddr, min);
-                    @memset(e, null);
-                    break :blk TableInst.Elements{ .funcs = e };
-                },
+                else => .values,
             },
-            else => unreachable, // テーブル要素型は参照型のみ
+            else => .funcs,
+        };
+    }
+
+    /// テーブルインスタンスを追加し、そのアドレスを返す。
+    /// 具象型インデックスを含む要素型ではモジュールの型空間を渡すこと。
+    pub fn allocateTableInModule(self: *Store, table_type: TableType, types: []const module.SubType) std.mem.Allocator.Error!TableAddr {
+        return self.allocateTableImpl(table_type, types);
+    }
+
+    /// テーブルインスタンスを追加し、そのアドレスを返す。
+    /// 最小サイズぶんの null 要素を確保する。
+    pub fn allocateTable(self: *Store, table_type: TableType) std.mem.Allocator.Error!TableAddr {
+        return self.allocateTableImpl(table_type, null);
+    }
+
+    fn allocateTableImpl(self: *Store, table_type: TableType, types: ?[]const module.SubType) std.mem.Allocator.Error!TableAddr {
+        const min: usize = @intCast(table_type.limits.min);
+        const elements = switch (tableElementsKind(table_type.elem_type, types)) {
+            .externs => blk: {
+                const e = try self.alloc.alloc(?*anyopaque, min);
+                @memset(e, null);
+                break :blk TableInst.Elements{ .externs = e };
+            },
+            .funcs => blk: {
+                const e = try self.alloc.alloc(?FuncAddr, min);
+                @memset(e, null);
+                break :blk TableInst.Elements{ .funcs = e };
+            },
+            .values => blk: {
+                const e = try self.alloc.alloc(Value, min);
+                const null_val = switch (table_type.elem_type) {
+                    .ref => |rt| value.nullValueForHeapType(rt.heap_type),
+                    else => unreachable,
+                };
+                @memset(e, null_val);
+                break :blk TableInst.Elements{ .values = e };
+            },
         };
         errdefer freeTableElements(self.alloc, elements);
         try self.tables.append(self.alloc, .{ .type = table_type, .elements = elements });
@@ -224,6 +302,57 @@ pub const Store = struct {
         return @intCast(self.elems.items.len - 1);
     }
 
+    /// GC struct インスタンスを追加し、そのアドレスを返す。
+    pub fn allocateStruct(
+        self: *Store,
+        module_idx: u32,
+        type_idx: u32,
+        fields: []const Value,
+    ) std.mem.Allocator.Error!StructAddr {
+        const owned = try self.alloc.dupe(Value, fields);
+        errdefer self.alloc.free(owned);
+        try self.structs.append(self.alloc, .{
+            .module_idx = module_idx,
+            .type_idx = type_idx,
+            .fields = owned,
+        });
+        return @intCast(self.structs.items.len - 1);
+    }
+
+    /// GC array インスタンスを追加し、そのアドレスを返す。
+    pub fn allocateArray(
+        self: *Store,
+        module_idx: u32,
+        type_idx: u32,
+        elements: []const Value,
+    ) std.mem.Allocator.Error!ArrayAddr {
+        const owned = try self.alloc.dupe(Value, elements);
+        errdefer self.alloc.free(owned);
+        try self.arrays.append(self.alloc, .{
+            .module_idx = module_idx,
+            .type_idx = type_idx,
+            .elements = owned,
+        });
+        return @intCast(self.arrays.items.len - 1);
+    }
+
+    /// anyref を externref としてラップする。返すポインタは Store が所有する。
+    pub fn wrapExtern(self: *Store, v: Value) std.mem.Allocator.Error!*anyopaque {
+        const box = try self.alloc.create(Value);
+        errdefer self.alloc.destroy(box);
+        box.* = v;
+        try self.extern_boxes.append(self.alloc, box);
+        return @ptrCast(box);
+    }
+
+    /// `wrapExtern` で作られた externref なら元の Value を返す。
+    pub fn unwrapExtern(self: *Store, p: *anyopaque) ?Value {
+        for (self.extern_boxes.items) |box| {
+            if (@as(*anyopaque, @ptrCast(box)) == p) return box.*;
+        }
+        return null;
+    }
+
     /// インスタンス化が途中で失敗した際に、追加した関数/メモリ/グローバル/テーブル/
     /// データ/要素セグメントを指定の長さまで巻き戻す。余分な所有バッファも解放する。
     pub fn rollbackTo(
@@ -234,17 +363,34 @@ pub const Store = struct {
         tables_len: usize,
         datas_len: usize,
         elems_len: usize,
+        structs_len: usize,
+        arrays_len: usize,
+        extern_boxes_len: usize,
     ) void {
         for (self.mems.items[mems_len..]) |m| self.alloc.free(m.data);
         for (self.tables.items[tables_len..]) |t| freeTableElements(self.alloc, t.elements);
         for (self.datas.items[datas_len..]) |d| self.alloc.free(d.bytes);
         for (self.elems.items[elems_len..]) |e| self.alloc.free(e.funcs);
+        for (self.structs.items[structs_len..]) |s| self.alloc.free(s.fields);
+        for (self.arrays.items[arrays_len..]) |a| self.alloc.free(a.elements);
+        for (self.extern_boxes.items[extern_boxes_len..]) |b| self.alloc.destroy(b);
         self.funcs.shrinkRetainingCapacity(funcs_len);
         self.mems.shrinkRetainingCapacity(mems_len);
         self.globals.shrinkRetainingCapacity(globals_len);
         self.tables.shrinkRetainingCapacity(tables_len);
         self.datas.shrinkRetainingCapacity(datas_len);
         self.elems.shrinkRetainingCapacity(elems_len);
+        self.structs.shrinkRetainingCapacity(structs_len);
+        self.arrays.shrinkRetainingCapacity(arrays_len);
+        self.extern_boxes.shrinkRetainingCapacity(extern_boxes_len);
+    }
+
+    pub fn struct_(self: *Store, addr: StructAddr) *StructInst {
+        return &self.structs.items[addr];
+    }
+
+    pub fn array(self: *Store, addr: ArrayAddr) *ArrayInst {
+        return &self.arrays.items[addr];
     }
 
     pub fn func(self: *Store, addr: FuncAddr) *FuncInst {
@@ -309,6 +455,11 @@ pub const Store = struct {
                 const new = try self.alloc.realloc(x.*, new_len);
                 @memset(new[old_len..], init_ptr);
                 x.* = new;
+            },
+            .values => |*vs| {
+                const new = try self.alloc.realloc(vs.*, new_len);
+                @memset(new[old_len..], init_val);
+                vs.* = new;
             },
         }
         return old_len;
@@ -385,6 +536,26 @@ test "allocateTable creates externref table of null elements" {
     }
 }
 
+test "allocateTableInModule creates GC reference table with module types" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const types = [_]module.SubType{.{ .composite = .{ .struct_ = .{ .fields = &.{} } } }};
+    const table_type = module.TableType{
+        .elem_type = .{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 0 } } },
+        .limits = .{ .min = 1, .max = null },
+    };
+    const t = try s.allocateTableInModule(table_type, &types);
+    const table = s.table(t);
+    try testing.expect(table.elements == .values);
+    try testing.expect(table.elements.values[0].funcref == null);
+
+    const old = try s.growTable(t, 1, .{ .struct_ref = 7 });
+    try testing.expectEqual(@as(?usize, 1), old);
+    try testing.expectEqual(@as(usize, 2), s.table(t).len());
+    try testing.expectEqual(@as(?StructAddr, 7), s.table(t).elements.values[1].struct_ref);
+}
+
 test "rollbackTo removes added entries" {
     var s = Store.init(testing.allocator);
     defer s.deinit();
@@ -393,16 +564,35 @@ test "rollbackTo removes added entries" {
     _ = try s.allocateMem(.{ .limits = .{ .min = 1, .max = null } });
     _ = try s.allocateGlobal(.{ .value = .{ .i32 = 0 }, .mutable = false });
     _ = try s.allocateTable(.{ .elem_type = .funcref, .limits = .{ .min = 2, .max = null } });
+    const values = [_]Value{.{ .i32 = 1 }};
+    _ = try s.allocateStruct(0, 1, &values);
+    _ = try s.allocateArray(0, 2, &values);
+    _ = try s.wrapExtern(.{ .i32 = 3 });
 
     try testing.expectEqual(@as(usize, 1), s.funcs.items.len);
     try testing.expectEqual(@as(usize, 1), s.mems.items.len);
     try testing.expectEqual(@as(usize, 1), s.globals.items.len);
     try testing.expectEqual(@as(usize, 1), s.tables.items.len);
+    try testing.expectEqual(@as(usize, 1), s.structs.items.len);
+    try testing.expectEqual(@as(usize, 1), s.arrays.items.len);
+    try testing.expectEqual(@as(usize, 1), s.extern_boxes.items.len);
 
-    s.rollbackTo(0, 0, 0, 0, 0, 0);
+    s.rollbackTo(0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     try testing.expectEqual(@as(usize, 0), s.funcs.items.len);
     try testing.expectEqual(@as(usize, 0), s.mems.items.len);
     try testing.expectEqual(@as(usize, 0), s.globals.items.len);
     try testing.expectEqual(@as(usize, 0), s.tables.items.len);
+    try testing.expectEqual(@as(usize, 0), s.structs.items.len);
+    try testing.expectEqual(@as(usize, 0), s.arrays.items.len);
+    try testing.expectEqual(@as(usize, 0), s.extern_boxes.items.len);
+}
+
+test "Store.deinit frees heap objects" {
+    var s = Store.init(testing.allocator);
+    const values = [_]Value{ .{ .i32 = 1 }, .{ .i31 = 2 } };
+    _ = try s.allocateStruct(0, 1, &values);
+    _ = try s.allocateArray(0, 2, &values);
+    _ = try s.wrapExtern(.{ .i31 = 3 });
+    s.deinit();
 }

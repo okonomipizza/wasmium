@@ -167,7 +167,7 @@ pub fn readRefType(r: *Reader) DecodeError!ValType {
 }
 
 /// 実行時の値のタグ。`ValType` から分離したコンパクトな列挙型。
-/// 順序は snapshot のタグ値（0..6）と一致させる。
+/// 順序は snapshot のタグ値と一致させる（既存タグ 0..6 は変更しない）。
 pub const ValueTag = enum(u8) {
     i32,
     i64,
@@ -176,6 +176,12 @@ pub const ValueTag = enum(u8) {
     funcref,
     externref,
     v128,
+    /// GC struct インスタンス参照（`store.StructAddr`）。
+    struct_ref,
+    /// GC array インスタンス参照（`store.ArrayAddr`）。
+    array_ref,
+    /// 31 ビット整数参照（下位 31 ビットのみ使用）。
+    i31,
 };
 
 /// 実行時の値。タグが `ValueTag` の tagged union。
@@ -193,6 +199,12 @@ pub const Value = union(ValueTag) {
     externref: ?*anyopaque,
     /// 128 ビットベクトル。16 バイトの生ビット列（レーン解釈前の即値そのまま）。
     v128: [16]u8,
+    /// struct インスタンス参照。null は ref.null（funcref null）で表す。
+    struct_ref: ?store.StructAddr,
+    /// array インスタンス参照。null は ref.null（funcref null）で表す。
+    array_ref: ?store.ArrayAddr,
+    /// 31 ビット整数参照。下位 31 ビットを符号なしで保持する。
+    i31: u31,
 
     /// この値の型を返す（参照型は null 許容の funcref / externref として扱う）。
     pub fn valType(self: Value) ValType {
@@ -204,6 +216,9 @@ pub const Value = union(ValueTag) {
             .funcref => ValType.funcref,
             .externref => ValType.externref,
             .v128 => .v128,
+            .struct_ref => ValType{ .ref = .{ .nullable = true, .heap_type = .struct_ } },
+            .array_ref => ValType{ .ref = .{ .nullable = true, .heap_type = .array } },
+            .i31 => ValType{ .ref = .{ .nullable = true, .heap_type = .i31 } },
         };
     }
 
@@ -223,6 +238,9 @@ pub const Value = union(ValueTag) {
             .funcref => |v| v == other.funcref,
             .externref => |v| v == other.externref,
             .v128 => |v| std.mem.eql(u8, &v, &other.v128),
+            .struct_ref => |v| v == other.struct_ref,
+            .array_ref => |v| v == other.array_ref,
+            .i31 => |v| v == other.i31,
         };
     }
 
@@ -245,6 +263,13 @@ pub const Value = union(ValueTag) {
                 if (v) |p| try writer.print("externref({x})", .{@intFromPtr(p)}) else try writer.writeAll("externref(null)");
             },
             .v128 => |v| try writer.print("v128({s})", .{std.fmt.fmtSliceHexLower(&v)}),
+            .struct_ref => |v| {
+                if (v) |a| try writer.print("struct_ref({d})", .{a}) else try writer.writeAll("struct_ref(null)");
+            },
+            .array_ref => |v| {
+                if (v) |a| try writer.print("array_ref({d})", .{a}) else try writer.writeAll("array_ref(null)");
+            },
+            .i31 => |v| try writer.print("i31({d})", .{v}),
         }
     }
 };

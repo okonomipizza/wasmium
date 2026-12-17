@@ -95,6 +95,34 @@ pub const MemoryCopy = struct {
     src: u32,
 };
 
+/// br_on_cast / br_on_cast_fail の即値。
+/// castop のビット 0 が src の nullable、ビット 1 が dst の nullable。
+pub const CastBranch = struct {
+    label: u32,
+    src_nullable: bool,
+    dst_nullable: bool,
+    src_heap: HeapType,
+    dst_heap: HeapType,
+};
+
+/// struct.get / get_s / get_u / set の即値。
+pub const StructField = struct {
+    type_idx: u32,
+    field_idx: u32,
+};
+
+/// array.new_fixed の即値。
+pub const ArrayNewFixed = struct {
+    type_idx: u32,
+    count: u32,
+};
+
+/// array.copy の即値。
+pub const ArrayCopy = struct {
+    dst_type_idx: u32,
+    src_type_idx: u32,
+};
+
 // ---- SIMD（表駆動）----
 
 /// SIMD 命令の即値レイアウト。decode はこれに従い即値を読む。
@@ -559,6 +587,35 @@ pub const Instruction = union(enum) {
     /// br_on_non_null（0xD6）: 非 null なら labelidx へ分岐。
     br_on_non_null: u32,
 
+    // GC（0xFB プリフィックス）
+    struct_new: u32,
+    struct_new_default: u32,
+    struct_get: StructField,
+    struct_get_s: StructField,
+    struct_get_u: StructField,
+    struct_set: StructField,
+    array_new: u32,
+    array_new_default: u32,
+    array_new_fixed: ArrayNewFixed,
+    array_get: u32,
+    array_get_s: u32,
+    array_get_u: u32,
+    array_set: u32,
+    array_len,
+    array_fill: u32,
+    array_copy: ArrayCopy,
+    ref_test: HeapType,
+    ref_test_null: HeapType,
+    ref_cast: HeapType,
+    ref_cast_null: HeapType,
+    br_on_cast: CastBranch,
+    br_on_cast_fail: CastBranch,
+    any_convert_extern,
+    extern_convert_any,
+    ref_i31,
+    i31_get_s,
+    i31_get_u,
+
     // table
     table_get: u32,
     table_set: u32,
@@ -926,6 +983,58 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0xD4 => .ref_as_non_null,
         0xD5 => .{ .br_on_null = try r.readUleb32() },
         0xD6 => .{ .br_on_non_null = try r.readUleb32() },
+
+        // GC（0xFB プリフィックス）
+        0xFB => blk: {
+            const sub = try r.readUleb32();
+            break :blk switch (sub) {
+                0x00 => .{ .struct_new = try r.readUleb32() },
+                0x01 => .{ .struct_new_default = try r.readUleb32() },
+                0x02 => .{ .struct_get = .{ .type_idx = try r.readUleb32(), .field_idx = try r.readUleb32() } },
+                0x03 => .{ .struct_get_s = .{ .type_idx = try r.readUleb32(), .field_idx = try r.readUleb32() } },
+                0x04 => .{ .struct_get_u = .{ .type_idx = try r.readUleb32(), .field_idx = try r.readUleb32() } },
+                0x05 => .{ .struct_set = .{ .type_idx = try r.readUleb32(), .field_idx = try r.readUleb32() } },
+                0x06 => .{ .array_new = try r.readUleb32() },
+                0x07 => .{ .array_new_default = try r.readUleb32() },
+                0x08 => .{ .array_new_fixed = .{ .type_idx = try r.readUleb32(), .count = try r.readUleb32() } },
+                // array.new_data / array.new_elem はスコープ外。
+                0x09, 0x0A => error.UnsupportedOpcode,
+                0x0B => .{ .array_get = try r.readUleb32() },
+                0x0C => .{ .array_get_s = try r.readUleb32() },
+                0x0D => .{ .array_get_u = try r.readUleb32() },
+                0x0E => .{ .array_set = try r.readUleb32() },
+                0x0F => .array_len,
+                0x10 => .{ .array_fill = try r.readUleb32() },
+                0x11 => .{ .array_copy = .{ .dst_type_idx = try r.readUleb32(), .src_type_idx = try r.readUleb32() } },
+                // array.init_data / array.init_elem はスコープ外。
+                0x12, 0x13 => error.UnsupportedOpcode,
+                0x14 => .{ .ref_test = try value.readHeapType(r) },
+                0x15 => .{ .ref_test_null = try value.readHeapType(r) },
+                0x16 => .{ .ref_cast = try value.readHeapType(r) },
+                0x17 => .{ .ref_cast_null = try value.readHeapType(r) },
+                0x18, 0x19 => blk2: {
+                    const castop = try r.readUleb32();
+                    if (castop > 3) return error.UnsupportedOpcode;
+                    const label = try r.readUleb32();
+                    const ht1 = try value.readHeapType(r);
+                    const ht2 = try value.readHeapType(r);
+                    const payload: CastBranch = .{
+                        .label = label,
+                        .src_nullable = (castop & 1) != 0,
+                        .dst_nullable = (castop & 2) != 0,
+                        .src_heap = ht1,
+                        .dst_heap = ht2,
+                    };
+                    break :blk2 if (sub == 0x18) .{ .br_on_cast = payload } else .{ .br_on_cast_fail = payload };
+                },
+                0x1A => .any_convert_extern,
+                0x1B => .extern_convert_any,
+                0x1C => .ref_i31,
+                0x1D => .i31_get_s,
+                0x1E => .i31_get_u,
+                else => return error.UnsupportedOpcode,
+            };
+        },
 
         // memory load
         0x28 => .{ .i32_load = try readMemArg(r) },
@@ -1581,4 +1690,79 @@ test "decode function reference instructions" {
     try testing.expectEqual(Instruction{ .br_on_null = 2 }, insns[4]);
     try testing.expectEqual(Instruction{ .br_on_non_null = 5 }, insns[5]);
     try testing.expectEqual(Instruction.end, insns[6]);
+}
+
+test "decode GC instructions" {
+    const code = [_]u8{
+        0xFB, 0x00, 0x01, // struct.new 1
+        0xFB, 0x01, 0x01, // struct.new_default 1
+        0xFB, 0x02, 0x01, 0x02, // struct.get 1 2
+        0xFB, 0x03, 0x01, 0x02, // struct.get_s 1 2
+        0xFB, 0x04, 0x01, 0x02, // struct.get_u 1 2
+        0xFB, 0x05, 0x01, 0x02, // struct.set 1 2
+        0xFB, 0x06, 0x01, // array.new 1
+        0xFB, 0x07, 0x01, // array.new_default 1
+        0xFB, 0x08, 0x01, 0x03, // array.new_fixed 1 3
+        0xFB, 0x0B, 0x01, // array.get 1
+        0xFB, 0x0C, 0x01, // array.get_s 1
+        0xFB, 0x0D, 0x01, // array.get_u 1
+        0xFB, 0x0E, 0x01, // array.set 1
+        0xFB, 0x0F, // array.len
+        0xFB, 0x10, 0x01, // array.fill 1
+        0xFB, 0x11, 0x01, 0x02, // array.copy 1 2
+        0xFB, 0x14, 0x6B, // ref.test struct
+        0xFB, 0x15, 0x6C, // ref.test_null i31
+        0xFB, 0x16, 0x01, // ref.cast 1
+        0xFB, 0x17, 0x6E, // ref.cast_null any
+        0xFB, 0x18, 0x02, 0x01, 0x6B, 0x01, // br_on_cast castop=2 label=1 struct -> 1
+        0xFB, 0x19, 0x00, 0x02, 0x01, 0x02, // br_on_cast_fail castop=0 label=2 1 -> 2
+        0xFB, 0x1A, // any.convert_extern
+        0xFB, 0x1B, // extern.convert_any
+        0xFB, 0x1C, // ref.i31
+        0xFB, 0x1D, // i31.get_s
+        0xFB, 0x1E, // i31.get_u
+        0x0B,
+    };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(Instruction{ .struct_new = 1 }, insns[0]);
+    try testing.expectEqual(Instruction{ .struct_new_default = 1 }, insns[1]);
+    try testing.expectEqual(Instruction{ .struct_get = .{ .type_idx = 1, .field_idx = 2 } }, insns[2]);
+    try testing.expectEqual(Instruction{ .array_new_fixed = .{ .type_idx = 1, .count = 3 } }, insns[8]);
+    try testing.expectEqual(Instruction.array_len, insns[13]);
+    try testing.expectEqual(Instruction{ .array_copy = .{ .dst_type_idx = 1, .src_type_idx = 2 } }, insns[15]);
+    try testing.expectEqual(Instruction{ .ref_test = .struct_ }, insns[16]);
+    try testing.expectEqual(Instruction{ .ref_test_null = .i31 }, insns[17]);
+    try testing.expectEqual(Instruction{ .ref_cast = .{ .type_idx = 1 } }, insns[18]);
+    try testing.expectEqual(Instruction{ .ref_cast_null = .any }, insns[19]);
+    try testing.expectEqual(Instruction{ .br_on_cast = .{
+        .label = 1,
+        .src_nullable = false,
+        .dst_nullable = true,
+        .src_heap = .struct_,
+        .dst_heap = .{ .type_idx = 1 },
+    } }, insns[20]);
+    try testing.expectEqual(Instruction{ .br_on_cast_fail = .{
+        .label = 2,
+        .src_nullable = false,
+        .dst_nullable = false,
+        .src_heap = .{ .type_idx = 1 },
+        .dst_heap = .{ .type_idx = 2 },
+    } }, insns[21]);
+    try testing.expectEqual(Instruction.any_convert_extern, insns[22]);
+    try testing.expectEqual(Instruction.extern_convert_any, insns[23]);
+    try testing.expectEqual(Instruction.ref_i31, insns[24]);
+    try testing.expectEqual(Instruction.i31_get_s, insns[25]);
+    try testing.expectEqual(Instruction.i31_get_u, insns[26]);
+    try testing.expectEqual(Instruction.end, insns[27]);
+}
+
+test "decode GC rejects out-of-scope subopcodes and castop" {
+    const data_bad = [_]u8{ 0xFB, 0x09, 0x01, 0x0B };
+    try testing.expectError(error.UnsupportedOpcode, decodeWith(&data_bad));
+    const init_bad = [_]u8{ 0xFB, 0x12, 0x01, 0x0B };
+    try testing.expectError(error.UnsupportedOpcode, decodeWith(&init_bad));
+    const cast_bad = [_]u8{ 0xFB, 0x18, 0x04, 0x00, 0x6B, 0x6B, 0x0B };
+    try testing.expectError(error.UnsupportedOpcode, decodeWith(&cast_bad));
 }

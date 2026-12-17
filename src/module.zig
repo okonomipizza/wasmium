@@ -606,6 +606,13 @@ pub fn funcTypeSubtypeAcross(alloc: std.mem.Allocator, a_types: []const SubType,
     return chk.funcTypeSubtype(a, b);
 }
 
+/// 異なるモジュールの型空間に属するヒープ型同士のサブタイプ判定。
+pub fn heapTypeSubtypeAcross(alloc: std.mem.Allocator, a_types: []const SubType, a: HeapType, b_types: []const SubType, b: HeapType) std.mem.Allocator.Error!bool {
+    var chk = SubtypeChecker.init(alloc, a_types, b_types);
+    defer chk.deinit();
+    return chk.heapTypeSubtype(a, b);
+}
+
 test "FuncType eql" {
     const t1 = FuncType{ .params = &.{ .i32, .i64 }, .results = &.{.i32} };
     const t2 = FuncType{ .params = &.{ .i32, .i64 }, .results = &.{.i32} };

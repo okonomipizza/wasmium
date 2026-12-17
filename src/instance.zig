@@ -194,13 +194,13 @@ pub fn instantiate(
     // 定義グローバルを割り当てる（初期化式を評価）。
     for (m.globals, 0..) |g, i| {
         const count = imported_globals + i; // 既に初期化済みのグローバル数
-        const v = try evalConstExpr(st, funcs, globals, count, m.types, g.init);
+        const v = try evalConstExpr(st, module_idx, funcs, globals, count, m.types, g.init);
         globals[count] = try st.allocateGlobal(.{ .value = v, .mutable = g.type.mutable });
     }
 
     // 定義テーブルを割り当てる（初期要素は null）。
     for (m.tables, 0..) |tt, i| {
-        tables[imported_tables + i] = try st.allocateTable(tt);
+        tables[imported_tables + i] = try st.allocateTableInModule(tt, m.types);
     }
 
     // 要素セグメントを実体化する（index 空間を確立）。
@@ -229,7 +229,7 @@ pub fn instantiate(
         if (elem.mode != .active) continue;
         if (tables.len == 0) return error.NoTable;
         if (elem.table_idx >= tables.len) return error.InvalidTableIndex;
-        const offset_val = try evalConstExpr(st, funcs, globals, globals.len, m.types, elem.offset);
+        const offset_val = try evalConstExpr(st, module_idx, funcs, globals, globals.len, m.types, elem.offset);
         const table = st.table(tables[elem.table_idx]);
         const offset: u64 = switch (table.type.limits.addr_type) {
             .i32 => switch (offset_val) {
@@ -252,7 +252,7 @@ pub fn instantiate(
                             es[base + k] = funcs[fidx];
                         }
                     },
-                    .externs => return error.ElemTypeMismatch,
+                    .externs, .values => return error.ElemTypeMismatch,
                 }
             },
             .exprs => |exprs| {
@@ -260,7 +260,7 @@ pub fn instantiate(
                 switch (table.elements) {
                     .funcs => |es| {
                         for (exprs, 0..) |expr, k| {
-                            const v = try evalConstExpr(st, funcs, globals, globals.len, m.types, expr);
+                            const v = try evalConstExpr(st, module_idx, funcs, globals, globals.len, m.types, expr);
                             es[base + k] = switch (v) {
                                 .funcref => |a| a,
                                 else => return error.ElemTypeMismatch,
@@ -269,11 +269,17 @@ pub fn instantiate(
                     },
                     .externs => |es| {
                         for (exprs, 0..) |expr, k| {
-                            const v = try evalConstExpr(st, funcs, globals, globals.len, m.types, expr);
+                            const v = try evalConstExpr(st, module_idx, funcs, globals, globals.len, m.types, expr);
                             es[base + k] = switch (v) {
                                 .externref => |p| p,
                                 else => return error.ElemTypeMismatch,
                             };
+                        }
+                    },
+                    .values => |es| {
+                        for (exprs, 0..) |expr, k| {
+                            const v = try evalConstExpr(st, module_idx, funcs, globals, globals.len, m.types, expr);
+                            es[base + k] = v;
                         }
                     },
                 }
@@ -291,7 +297,7 @@ pub fn instantiate(
     for (m.data) |seg| {
         if (seg.mode != .active) continue;
         if (seg.mem_idx >= mems.len) return error.NoMemory;
-        const offset_val = try evalConstExpr(st, funcs, globals, globals.len, m.types, seg.offset);
+        const offset_val = try evalConstExpr(st, module_idx, funcs, globals, globals.len, m.types, seg.offset);
         const mem = st.mem(mems[seg.mem_idx]);
         const offset: u64 = switch (mem.type.limits.addr_type) {
             .i32 => switch (offset_val) {
@@ -369,6 +375,7 @@ fn resolveExport(
 /// `types` はモジュールの型空間（`ref.null` の型インデックス解決用）。
 fn evalConstExpr(
     st: *Store,
+    module_idx: u32,
     funcs: []const FuncAddr,
     globals: []const GlobalAddr,
     count: usize,
@@ -436,6 +443,110 @@ fn evalConstExpr(
                 @memcpy(&v, b);
                 try stack.append(st.alloc, .{ .v128 = v });
             },
+            0xFB => { // GC const 演算
+                const sub = try r.readUleb32();
+                switch (sub) {
+                    0x00, 0x01 => { // struct.new / struct.new_default
+                        const ti = try r.readUleb32();
+                        if (ti >= types.len) return error.InvalidTypeIndex;
+                        const fields = switch (types[ti].composite) {
+                            .struct_ => |s| s.fields,
+                            else => return error.InvalidConstExpr,
+                        };
+                        if (sub == 0x00) {
+                            if (stack.items.len < fields.len) return error.InvalidConstExpr;
+                            const start = stack.items.len - fields.len;
+                            for (fields, 0..) |f, i| {
+                                stack.items[start + i] = try packConstStorage(f.storage, stack.items[start + i]);
+                            }
+                            const addr = try st.allocateStruct(module_idx, ti, stack.items[start..]);
+                            stack.items.len = start;
+                            try stack.append(st.alloc, .{ .struct_ref = addr });
+                        } else {
+                            const vals = try st.alloc.alloc(Value, fields.len);
+                            defer st.alloc.free(vals);
+                            for (fields, 0..) |f, i| vals[i] = constDefaultStorage(f.storage);
+                            const addr = try st.allocateStruct(module_idx, ti, vals);
+                            try stack.append(st.alloc, .{ .struct_ref = addr });
+                        }
+                    },
+                    0x06, 0x07 => { // array.new / array.new_default
+                        const ti = try r.readUleb32();
+                        if (ti >= types.len) return error.InvalidTypeIndex;
+                        const field = switch (types[ti].composite) {
+                            .array => |a| a.field,
+                            else => return error.InvalidConstExpr,
+                        };
+                        const len_v = try popConst(st, &stack);
+                        const len_i: i32 = switch (len_v) {
+                            .i32 => |x| x,
+                            else => return error.InvalidConstExpr,
+                        };
+                        if (len_i < 0) return error.InvalidConstExpr;
+                        const len: usize = @intCast(len_i);
+                        const elem_val: Value = if (sub == 0x06) blk: {
+                            const init = try popConst(st, &stack);
+                            break :blk try packConstStorage(field.storage, init);
+                        } else constDefaultStorage(field.storage);
+                        const elems = try st.alloc.alloc(Value, len);
+                        defer st.alloc.free(elems);
+                        @memset(elems, elem_val);
+                        const addr = try st.allocateArray(module_idx, ti, elems);
+                        try stack.append(st.alloc, .{ .array_ref = addr });
+                    },
+                    0x08 => { // array.new_fixed
+                        const ti = try r.readUleb32();
+                        const n = try r.readUleb32();
+                        if (ti >= types.len) return error.InvalidTypeIndex;
+                        const field = switch (types[ti].composite) {
+                            .array => |a| a.field,
+                            else => return error.InvalidConstExpr,
+                        };
+                        const count_n: usize = @intCast(n);
+                        if (stack.items.len < count_n) return error.InvalidConstExpr;
+                        const start = stack.items.len - count_n;
+                        for (stack.items[start..]) |*slot| {
+                            slot.* = try packConstStorage(field.storage, slot.*);
+                        }
+                        const addr = try st.allocateArray(module_idx, ti, stack.items[start..]);
+                        stack.items.len = start;
+                        try stack.append(st.alloc, .{ .array_ref = addr });
+                    },
+                    0x1A => { // any.convert_extern
+                        const v = try popConst(st, &stack);
+                        const out: Value = switch (v) {
+                            .externref => |p| if (p) |ptr|
+                                st.unwrapExtern(ptr) orelse .{ .externref = ptr }
+                            else
+                                value.nullValueForHeapType(.any),
+                            else => return error.InvalidConstExpr,
+                        };
+                        try stack.append(st.alloc, out);
+                    },
+                    0x1B => { // extern.convert_any
+                        const v = try popConst(st, &stack);
+                        const out: Value = blk: {
+                            if (constIsNull(v)) break :blk .{ .externref = null };
+                            break :blk switch (v) {
+                                .externref => v,
+                                .i31, .struct_ref, .array_ref => .{ .externref = try st.wrapExtern(v) },
+                                else => return error.InvalidConstExpr,
+                            };
+                        };
+                        try stack.append(st.alloc, out);
+                    },
+                    0x1C => { // ref.i31
+                        const v = try popConst(st, &stack);
+                        const x: i32 = switch (v) {
+                            .i32 => |xv| xv,
+                            else => return error.InvalidConstExpr,
+                        };
+                        const bits: u32 = @bitCast(x);
+                        try stack.append(st.alloc, .{ .i31 = @intCast(bits & 0x7FFFFFFF) });
+                    },
+                    else => return error.InvalidConstExpr,
+                }
+            },
             else => return error.InvalidConstExpr,
         }
     }
@@ -444,6 +555,44 @@ fn evalConstExpr(
 fn popConst(st: *Store, stack: *std.ArrayList(Value)) Error!Value {
     _ = st;
     return stack.pop() orelse error.InvalidConstExpr;
+}
+
+fn packConstStorage(storage: module.StorageType, v: Value) Error!Value {
+    return switch (storage) {
+        .i8 => switch (v) {
+            .i32 => |x| .{ .i32 = @intCast(@as(u8, @truncate(@as(u32, @bitCast(x))))) },
+            else => error.InvalidConstExpr,
+        },
+        .i16 => switch (v) {
+            .i32 => |x| .{ .i32 = @intCast(@as(u16, @truncate(@as(u32, @bitCast(x))))) },
+            else => error.InvalidConstExpr,
+        },
+        .val => v,
+    };
+}
+
+fn constDefaultStorage(storage: module.StorageType) Value {
+    return switch (storage) {
+        .i8, .i16 => .{ .i32 = 0 },
+        .val => |vt| switch (vt) {
+            .i32 => .{ .i32 = 0 },
+            .i64 => .{ .i64 = 0 },
+            .f32 => .{ .f32 = 0 },
+            .f64 => .{ .f64 = 0 },
+            .v128 => .{ .v128 = [_]u8{0} ** 16 },
+            .ref => |rt| value.nullValueForHeapType(rt.heap_type),
+        },
+    };
+}
+
+fn constIsNull(v: Value) bool {
+    return switch (v) {
+        .funcref => |a| a == null,
+        .externref => |p| p == null,
+        .struct_ref => |a| a == null,
+        .array_ref => |a| a == null,
+        else => false,
+    };
 }
 
 fn readF32(r: *reader.Reader) !f32 {
@@ -1072,4 +1221,39 @@ test "instantiate rejects import kind mismatch" {
     // global を要求しているのに func を渡す。
     const imports = [_]Extern{.{ .func = 0 }};
     try testing.expectError(error.ImportKindMismatch, instantiate(testing.allocator, &st, 0, &d.module, &imports));
+}
+
+test "instantiate GC constant expressions in globals" {
+    // type 0: (struct (field (mut i32)))
+    // type 1: (array (mut i32))
+    // global 0: (ref null type 0) (struct.new 0 (i32.const 42))
+    // global 1: (ref null type 1) (array.new 1 (i32.const 7) (i32.const 3))
+    // global 2: (ref null i31) (ref.i31 (i32.const -1))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x08, 0x02, 0x5F, 0x01, 0x7F, 0x01, 0x5E,
+        0x7F, 0x01, 0x06, 0x1C, 0x03, 0x63, 0x00, 0x00,
+        0x41, 0x2A, 0xFB, 0x00, 0x00, 0x0B, 0x63, 0x01,
+        0x00, 0x41, 0x07, 0x41, 0x03, 0xFB, 0x06, 0x01,
+        0x0B, 0x6C, 0x00, 0x41, 0x7F, 0xFB, 0x1C, 0x0B,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), st.structs.items.len);
+    try testing.expectEqual(@as(usize, 1), st.arrays.items.len);
+    try testing.expectEqual(Value{ .struct_ref = 0 }, st.global(inst.globals[0]).value);
+    try testing.expectEqual(Value{ .array_ref = 0 }, st.global(inst.globals[1]).value);
+    try testing.expectEqual(Value{ .i31 = 0x7FFFFFFF }, st.global(inst.globals[2]).value);
+    try testing.expectEqual(Value{ .i32 = 42 }, st.structs.items[0].fields[0]);
+    try testing.expectEqual(@as(usize, 3), st.arrays.items[0].elements.len);
+    for (st.arrays.items[0].elements) |elem| {
+        try testing.expectEqual(Value{ .i32 = 7 }, elem);
+    }
 }

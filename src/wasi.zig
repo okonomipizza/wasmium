@@ -428,27 +428,67 @@ fn schedYield(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
     ok(results);
 }
 
+/// host 関数の型（引数・戻り値の宣言）。
+/// snapshot 検証と Engine のインポート型検査でも同じ定義を使う。
+pub fn signature(f: Fn) FuncType {
+    return switch (f) {
+        .args_get => ft(&.{ .i32, .i32 }, &.{.i32}),
+        .args_sizes_get => ft(&.{.i32}, &.{.i32}),
+        .environ_get => ft(&.{ .i32, .i32 }, &.{.i32}),
+        .environ_sizes_get => ft(&.{.i32}, &.{.i32}),
+        .clock_res_get => ft(&.{ .i32, .i32 }, &.{.i32}),
+        .clock_time_get => ft(&.{ .i32, .i64, .i32 }, &.{.i32}),
+        .fd_close => ft(&.{.i32}, &.{.i32}),
+        .fd_fdstat_get => ft(&.{ .i32, .i32 }, &.{.i32}),
+        .fd_read => ft(&.{ .i32, .i32, .i32, .i32 }, &.{.i32}),
+        .fd_seek => ft(&.{ .i32, .i64, .i32, .i32 }, &.{.i32}),
+        .fd_tell => ft(&.{ .i32, .i32 }, &.{.i32}),
+        .fd_write => ft(&.{ .i32, .i32, .i32, .i32 }, &.{.i32}),
+        .fd_prestat_get => ft(&.{ .i32, .i32 }, &.{.i32}),
+        .fd_prestat_dir_name => ft(&.{ .i32, .i32, .i32 }, &.{.i32}),
+        .proc_exit => ft(&.{.i32}, &.{}),
+        .random_get => ft(&.{ .i32, .i32 }, &.{.i32}),
+        .sched_yield => ft(&.{}, &.{.i32}),
+    };
+}
+
+/// モジュールが宣言したインポート関数型が host 実装に対して安全か。
+/// 結果型は完全一致、引数型は host 署名の接頭辞と一致し、余分な引数は
+/// 無視してよい（LLVM レガシー ABI の fd_fdstat_get 等を許容する）。
+pub fn hostDeclaredTypeCompatible(f: Fn, declared: FuncType) bool {
+    const sig = signature(f);
+    if (declared.results.len != sig.results.len) return false;
+    if (declared.params.len < sig.params.len) return false;
+    for (sig.params, 0..) |sp, i| {
+        if (!declared.params[i].eql(sp)) return false;
+    }
+    for (sig.results, 0..) |sr, i| {
+        if (!declared.results[i].eql(sr)) return false;
+    }
+    return true;
+}
+
 /// WASI host 関数のレジストリを `Fn` の宣言順で返す。
 /// 各要素の `userdata` は `ctx` に束縛される。
 pub fn hostFuncs(ctx: *WasiCtx) [std.meta.fields(Fn).len]HostFunc {
     return .{
-        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = argsGet },
-        .{ .type = ft(&.{.i32}, &.{.i32}), .userdata = ctx, .func = argsSizesGet },
-        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = environGet },
-        .{ .type = ft(&.{.i32}, &.{.i32}), .userdata = ctx, .func = environSizesGet },
-        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = clockResGet },
-        .{ .type = ft(&.{ .i32, .i64, .i32 }, &.{.i32}), .userdata = ctx, .func = clockTimeGet },
-        .{ .type = ft(&.{.i32}, &.{.i32}), .userdata = ctx, .func = fdClose },
-        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdFdstatGet },
-        .{ .type = ft(&.{ .i32, .i32, .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdRead },
-        .{ .type = ft(&.{ .i32, .i64, .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdSeek },
-        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdTell },
-        .{ .type = ft(&.{ .i32, .i32, .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdWrite },
-        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdPrestatGet },
-        .{ .type = ft(&.{ .i32, .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = fdPrestatDirName },
-        .{ .type = ft(&.{.i32}, &.{}), .userdata = ctx, .func = procExit },
-        .{ .type = ft(&.{ .i32, .i32 }, &.{.i32}), .userdata = ctx, .func = randomGet },
-        .{ .type = ft(&.{}, &.{.i32}), .userdata = ctx, .func = schedYield },
+        .{ .type = signature(.args_get), .userdata = ctx, .func = argsGet },
+        .{ .type = signature(.args_sizes_get), .userdata = ctx, .func = argsSizesGet },
+        .{ .type = signature(.environ_get), .userdata = ctx, .func = environGet },
+        .{ .type = signature(.environ_sizes_get), .userdata = ctx, .func = environSizesGet },
+        .{ .type = signature(.clock_res_get), .userdata = ctx, .func = clockResGet },
+        .{ .type = signature(.clock_time_get), .userdata = ctx, .func = clockTimeGet },
+        .{ .type = signature(.fd_close), .userdata = ctx, .func = fdClose },
+        .{ .type = signature(.fd_fdstat_get), .userdata = ctx, .func = fdFdstatGet },
+        .{ .type = signature(.fd_read), .userdata = ctx, .func = fdRead },
+        .{ .type = signature(.fd_seek), .userdata = ctx, .func = fdSeek },
+        .{ .type = signature(.fd_tell), .userdata = ctx, .func = fdTell },
+        .{ .type = signature(.fd_write), .userdata = ctx, .func = fdWrite },
+        .{ .type = signature(.fd_prestat_get), .userdata = ctx, .func = fdPrestatGet },
+        .{ .type = signature(.fd_prestat_dir_name), .userdata = ctx, .func = fdPrestatDirName },
+        .{ .type = signature(.proc_exit), .userdata = ctx, .func = procExit },
+        .{ .type = signature(.random_get), .userdata = ctx, .func = randomGet },
+        .{ .type = signature(.sched_yield), .userdata = ctx, .func = schedYield },
     };
 }
 
