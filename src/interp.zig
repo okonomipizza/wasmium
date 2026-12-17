@@ -36,6 +36,17 @@ pub const Error = error{
     InvalidTypeIndex,
     /// call_indirect のテーブルインデックスがインスタンスの table 空間を超えている。
     InvalidTableIndex,
+    /// memory.init / table.init / data.drop / elem.drop のデータセグメントインデックスが
+    /// インスタンスの data 空間を超えている。
+    InvalidDataIndex,
+    /// table.init / elem.drop の要素セグメントインデックスがインスタンスの elem 空間を超えている。
+    InvalidElemIndex,
+    /// memory.init の memidx がインスタンスの mem 空間を超えている（複数メモリ非対応）。
+    InvalidMemoryIndex,
+    /// memory.init / table.init が dropped 済みセグメントを参照した（トラップ）。
+    DroppedSegment,
+    /// table.init / table.copy でテーブル要素型が不一致（funcref セグメントを externref テーブルへ等）。
+    ElemTypeMismatch,
     /// call_indirect の要素インデックスが境界外、または要素が null。
     UndefinedElement,
     /// call_indirect の実関数型が期待型と一致しない。
@@ -513,6 +524,29 @@ pub const Interpreter = struct {
                     // 重複領域も正しくコピー（memmove 相当）。
                     @memmove(data[@intCast(dst)..][0..@intCast(len)], data[@intCast(src)..][0..@intCast(len)]);
                 },
+                .memory_init => |mi| {
+                    // スタック順: d, s, n（n が先頭）。d はメモリ先頭、s はセグメント先頭。
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (mi.mem_idx >= inst.mems.len) return error.InvalidMemoryIndex;
+                    if (mi.data_idx >= inst.data.len) return error.InvalidDataIndex;
+                    const seg = self.store.data(inst.data[mi.data_idx]);
+                    if (seg.dropped) return error.DroppedSegment;
+                    const n = self.popI32();
+                    const s = self.popI32();
+                    const d = self.popI32();
+                    const mem_data = self.store.mem(inst.mems[mi.mem_idx]).data;
+                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
+                    const src: u64 = @as(u64, @as(u32, @bitCast(s)));
+                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
+                    if (dst + len > mem_data.len) return error.OutOfBoundsMemoryAccess;
+                    if (src + len > seg.bytes.len) return error.OutOfBoundsMemoryAccess;
+                    @memcpy(mem_data[@intCast(dst)..][0..@intCast(len)], seg.bytes[@intCast(src)..][0..@intCast(len)]);
+                },
+                .data_drop => |di| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (di >= inst.data.len) return error.InvalidDataIndex;
+                    self.store.data(inst.data[di]).dropped = true;
+                },
 
                 // table bulk（0xFC 0x0F..0x11）
                 .table_size => |ti| {
@@ -559,6 +593,71 @@ pub const Interpreter = struct {
                                 else => null,
                             };
                             @memset(es[s..][0..c], val);
+                        },
+                    }
+                },
+                .table_init => |ti| {
+                    // スタック順: d, s, n（n が先頭）。d はテーブル先頭、s はセグメント先頭。
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (ti.table_idx >= inst.tables.len) return error.InvalidTableIndex;
+                    if (ti.elem_idx >= inst.elems.len) return error.InvalidElemIndex;
+                    const seg = self.store.elem(inst.elems[ti.elem_idx]);
+                    if (seg.dropped) return error.DroppedSegment;
+                    const table = self.store.table(inst.tables[ti.table_idx]);
+                    const n = self.popI32();
+                    const s = self.popI32();
+                    const d = self.popI32();
+                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
+                    const src: u64 = @as(u64, @as(u32, @bitCast(s)));
+                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
+                    if (dst + len > table.len()) return error.UndefinedElement;
+                    if (src + len > seg.funcs.len) return error.UndefinedElement;
+                    const dst_u: usize = @intCast(dst);
+                    const src_u: usize = @intCast(src);
+                    const len_u: usize = @intCast(len);
+                    switch (table.elements) {
+                        .funcs => |es| {
+                            for (0..len_u) |k| {
+                                if (seg.funcs[src_u + k] >= inst.funcs.len) return error.InvalidFuncIndex;
+                            }
+                            for (0..len_u) |k| {
+                                es[dst_u + k] = inst.funcs[seg.funcs[src_u + k]];
+                            }
+                        },
+                        .externs => return error.ElemTypeMismatch,
+                    }
+                },
+                .elem_drop => |ei| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (ei >= inst.elems.len) return error.InvalidElemIndex;
+                    self.store.elem(inst.elems[ei]).dropped = true;
+                },
+                .table_copy => |tc| {
+                    // スタック順: d, s, n（n が先頭）。d は dst 先頭、s は src 先頭。
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    if (tc.dst >= inst.tables.len) return error.InvalidTableIndex;
+                    if (tc.src >= inst.tables.len) return error.InvalidTableIndex;
+                    const dst_table = self.store.table(inst.tables[tc.dst]);
+                    const src_table = self.store.table(inst.tables[tc.src]);
+                    const n = self.popI32();
+                    const s = self.popI32();
+                    const d = self.popI32();
+                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
+                    const src: u64 = @as(u64, @as(u32, @bitCast(s)));
+                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
+                    if (dst + len > dst_table.len()) return error.UndefinedElement;
+                    if (src + len > src_table.len()) return error.UndefinedElement;
+                    const dst_u: usize = @intCast(dst);
+                    const src_u: usize = @intCast(src);
+                    const len_u: usize = @intCast(len);
+                    switch (dst_table.elements) {
+                        .funcs => |de| switch (src_table.elements) {
+                            .funcs => |se| @memmove(de[dst_u..][0..len_u], se[src_u..][0..len_u]),
+                            .externs => return error.ElemTypeMismatch,
+                        },
+                        .externs => |de| switch (src_table.elements) {
+                            .externs => |se| @memmove(de[dst_u..][0..len_u], se[src_u..][0..len_u]),
+                            .funcs => return error.ElemTypeMismatch,
                         },
                     }
                 },
@@ -1310,6 +1409,7 @@ fn makeFixtureTypes(comptime types: []const module.FuncType, comptime func_type_
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
 
     const modules = try a.alloc(*const Module, 1);
@@ -1324,6 +1424,8 @@ fn makeFixtureTypes(comptime types: []const module.FuncType, comptime func_type_
         .mems = &.{},
         .globals = &.{},
         .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -1796,6 +1898,7 @@ fn makeCallFixture(comptime specs: []const struct {
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -1806,6 +1909,8 @@ fn makeCallFixture(comptime specs: []const struct {
         .mems = &.{},
         .globals = &.{},
         .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -1925,6 +2030,7 @@ fn makeMemFixture(
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -1939,6 +2045,8 @@ fn makeMemFixture(
         .mems = imems,
         .globals = global_addrs,
         .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -2251,6 +2359,7 @@ test "externref from host function via ref.is_null" {
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -2265,6 +2374,8 @@ test "externref from host function via ref.is_null" {
         .mems = &.{},
         .globals = &.{},
         .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -2340,6 +2451,7 @@ fn makeTableFixture(
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -2352,6 +2464,8 @@ fn makeTableFixture(
         .mems = &.{},
         .globals = &.{},
         .tables = itables,
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -2500,6 +2614,263 @@ test "end-to-end: data segment initializes memory read by i32.load" {
     try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
 }
 
+const EndToEnd = struct {
+    arena: std.heap.ArenaAllocator,
+    store: *Store,
+    interp: Interpreter,
+    inst: *Instance,
+
+    fn deinit(self: *EndToEnd) void {
+        self.interp.deinit();
+        self.store.deinit();
+        testing.allocator.destroy(self.store);
+        self.arena.deinit();
+    }
+};
+
+/// 生 wasm バイト列を decode → instantiate して Interpreter を組み立てる。
+fn setupModule(bytes: []const u8) !EndToEnd {
+    const decoder = @import("decoder.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var dec = decoder.Decoder.init(a, bytes);
+    const m = try a.create(Module);
+    m.* = try dec.decode();
+
+    const st = try testing.allocator.create(Store);
+    errdefer testing.allocator.destroy(st);
+    st.* = Store.init(testing.allocator);
+
+    const inst = try a.create(Instance);
+    inst.* = try instance.instantiate(a, st, 0, m, &.{});
+
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
+    return .{ .arena = arena, .store = st, .interp = interp, .inst = inst };
+}
+
+test "memory.init copies passive data segment" {
+    // (module (type (func (result i32))) (func (type 0) i32.const 0 i32.const 0 i32.const 4
+    //         memory.init 0 i32.const 0 i32.load) (memory 1) (data "\2a\00\00\00"))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, // type: () -> i32
+        0x03, 0x02, 0x01, 0x00, // function: 1 (type 0)
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x07, 0x01, 0x01, 0x04, 0x2A, 0x00, 0x00, 0x00, // data: 1 passive, i32 42
+        0x0A, 0x13, 0x01, 0x11, 0x00, // code: 1 body, size 17, 0 locals
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x04, // i32.const 0, 0, 4
+        0xFC, 0x08, 0x00, 0x00, // memory.init 0 0
+        0x41, 0x00, 0x28, 0x02, 0x00, 0x0B, // i32.const 0, i32.load, end
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "memory.init after data.drop traps" {
+    // (module (func data.drop 0 i32.const 0 i32.const 0 i32.const 1 memory.init 0)
+    //         (memory 1) (data "\00"))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x04, 0x01, 0x01, 0x01, 0x00, // data: 1 passive, 1 byte
+        0x0A, 0x11, 0x01, 0x0F, 0x00, // code: 1 body, size 15, 0 locals
+        0xFC, 0x09, 0x00, // data.drop 0
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x01, // i32.const 0, 0, 1
+        0xFC, 0x08, 0x00, 0x00, // memory.init 0 0
+        0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.DroppedSegment, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "memory.init source out of bounds traps" {
+    // (module (func i32.const 0 i32.const 4 i32.const 1 memory.init 0)
+    //         (memory 1) (data "\00"))  // src=4 は 1 バイトセグメントの範囲外
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x04, 0x01, 0x01, 0x01, 0x00, // data: 1 passive, 1 byte
+        0x0A, 0x0E, 0x01, 0x0C, 0x00, // code: 1 body, size 12, 0 locals
+        0x41, 0x00, 0x41, 0x04, 0x41, 0x01, // i32.const 0, 4, 1
+        0xFC, 0x08, 0x00, 0x00, // memory.init 0 0
+        0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.OutOfBoundsMemoryAccess, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "active data segment is dropped after instantiation" {
+    // (module (func i32.const 0 i32.const 0 i32.const 1 memory.init 0)
+    //         (memory 1) (data (i32.const 0) "\00"))
+    // アクティブセグメントは適用後に dropped になるため memory.init はトラップ。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
+        0x0B, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x01, 0x00, // data: 1 active at offset 0, 1 byte
+        0x0A, 0x0E, 0x01, 0x0C, 0x00, // code: 1 body, size 12, 0 locals
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x01, // i32.const 0, 0, 1
+        0xFC, 0x08, 0x00, 0x00, // memory.init 0 0
+        0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.DroppedSegment, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "table.init copies passive elem segment into table" {
+    // (module (type (func (result i32))) (func (type 0) i32.const 42)
+    //         (func (type 0) i32.const 0 i32.const 0 i32.const 1 table.init 0
+    //                i32.const 0 call_indirect 0 0)
+    //         (table 1 funcref) (elem funcref 0))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, // type: () -> i32
+        0x03, 0x03, 0x02, 0x00, 0x00, // function: 2 (both type 0)
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1 funcref min 1
+        0x09, 0x05, 0x01, 0x01, 0x70, 0x01, 0x00, // elem: 1 passive funcref [0]
+        0x0A, 0x18, 0x02, // code: 2 bodies
+        0x04, 0x00, 0x41, 0x2A, 0x0B, // func 0: i32.const 42
+        0x11, 0x00, // func 1: size 17, 0 locals
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x01, // i32.const 0, 0, 1
+        0xFC, 0x0C, 0x00, 0x00, // table.init 0 0
+        0x41, 0x00, 0x11, 0x00, 0x00, 0x0B, // i32.const 0, call_indirect 0 0, end
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[1], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "table.init after elem.drop traps" {
+    // (module (func elem.drop 0 i32.const 0 i32.const 0 i32.const 1 table.init 0)
+    //         (table 1 funcref) (elem funcref 0))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1 funcref min 1
+        0x09, 0x05, 0x01, 0x01, 0x70, 0x01, 0x00, // elem: 1 passive funcref [0]
+        0x0A, 0x11, 0x01, 0x0F, 0x00, // code: 1 body, size 15, 0 locals
+        0xFC, 0x0D, 0x00, // elem.drop 0
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x01, // i32.const 0, 0, 1
+        0xFC, 0x0C, 0x00, 0x00, // table.init 0 0
+        0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.DroppedSegment, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "table.copy copies elements" {
+    // (module (type (func (result i32))) (func (type 0) i32.const 42)
+    //         (func (type 0) i32.const 1 i32.const 0 i32.const 1 table.copy 0 0
+    //                i32.const 1 call_indirect 0 0)
+    //         (table 2 funcref) (elem (i32.const 0) 0))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, // type: () -> i32
+        0x03, 0x03, 0x02, 0x00, 0x00, // function: 2 (both type 0)
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x02, // table: 1 funcref min 2
+        0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x01, 0x00, // elem: active [0] at offset 0
+        0x0A, 0x18, 0x02, // code: 2 bodies
+        0x04, 0x00, 0x41, 0x2A, 0x0B, // func 0: i32.const 42
+        0x11, 0x00, // func 1: size 17, 0 locals
+        0x41, 0x01, 0x41, 0x00, 0x41, 0x01, // i32.const 1, 0, 1
+        0xFC, 0x0E, 0x00, 0x00, // table.copy 0 0
+        0x41, 0x01, 0x11, 0x00, 0x00, 0x0B, // i32.const 1, call_indirect 0 0, end
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[1], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "table.init func index out of range traps" {
+    // (module (func i32.const 0 i32.const 0 i32.const 1 table.init 0)
+    //         (table 1 funcref) (elem funcref 1))  // funcidx 1 は関数空間（0 のみ）の範囲外
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1 funcref min 1
+        0x09, 0x05, 0x01, 0x01, 0x70, 0x01, 0x01, // elem: 1 passive funcref [1]
+        0x0A, 0x0E, 0x01, 0x0C, 0x00, // code: 1 body, size 12, 0 locals
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x01, // i32.const 0, 0, 1
+        0xFC, 0x0C, 0x00, 0x00, // table.init 0 0
+        0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.InvalidFuncIndex, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "table.init on declarative segment traps" {
+    // (module (func i32.const 0 i32.const 0 i32.const 1 table.init 0)
+    //         (table 1 funcref) (elem declare func 0))
+    // declarative セグメントはインスタンス化後に dropped になるため table.init はトラップ。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function: 1
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table: 1 funcref min 1
+        0x09, 0x05, 0x01, 0x03, 0x70, 0x01, 0x00, // elem: 1 declarative funcref [0]
+        0x0A, 0x0E, 0x01, 0x0C, 0x00, // code: 1 body, size 12, 0 locals
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x01, // i32.const 0, 0, 1
+        0xFC, 0x0C, 0x00, 0x00, // table.init 0 0
+        0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.DroppedSegment, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "table.copy handles overlapping regions" {
+    // (module (type (func (result i32)))
+    //   (func (type 0) i32.const 42)   ; table[0]
+    //   (func (type 0) i32.const 7)    ; table[1]
+    //   (func (type 0) i32.const 1)    ; table[2]
+    //   (func (type 0) i32.const 1 i32.const 0 i32.const 2 table.copy 0 0
+    //          i32.const 2 call_indirect 0 0)
+    //   (table 3 funcref) (elem (i32.const 0) 0 1 2))
+    // table.copy(dst=1, src=0, n=2) で重複領域コピー後 [0,0,1] になる（table[2] は f1=7）。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, // type: () -> i32
+        0x03, 0x05, 0x04, 0x00, 0x00, 0x00, 0x00, // function: 4
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x03, // table: 1 funcref min 3
+        0x09, 0x09, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x03, 0x00, 0x01, 0x02, // elem: active [0,1,2]
+        0x0A, 0x22, 0x04, // code: 4 bodies
+        0x04, 0x00, 0x41, 0x2A, 0x0B, // func 0: i32.const 42
+        0x04, 0x00, 0x41, 0x07, 0x0B, // func 1: i32.const 7
+        0x04, 0x00, 0x41, 0x01, 0x0B, // func 2: i32.const 1
+        0x11, 0x00, // func 3: size 17, 0 locals
+        0x41, 0x01, 0x41, 0x00, 0x41, 0x02, // i32.const 1, 0, 2
+        0xFC, 0x0E, 0x00, 0x00, // table.copy 0 0
+        0x41, 0x02, 0x11, 0x00, 0x00, 0x0B, // i32.const 2, call_indirect 0 0, end
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[3], &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
 // ---- host 関数のテスト ----
 
 fn hostIdentity(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
@@ -2561,6 +2932,7 @@ test "call host function from wasm" {
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -2575,6 +2947,8 @@ test "call host function from wasm" {
         .mems = &.{},
         .globals = &.{},
         .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -2622,6 +2996,7 @@ test "host invoke reuses interpreter after wasm trap" {
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -2635,6 +3010,8 @@ test "host invoke reuses interpreter after wasm trap" {
         .mems = &.{},
         .globals = &.{},
         .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -2716,6 +3093,7 @@ test "host function accesses caller memory" {
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -2731,6 +3109,8 @@ test "host function accesses caller memory" {
         .mems = imems,
         .globals = &.{},
         .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };
@@ -2810,6 +3190,7 @@ test "host function sees null memory from memory-less caller" {
         .bodies = bodies,
         .elems = &.{},
         .data = &.{},
+        .data_count = null,
     };
     const modules = try a.alloc(*const Module, 1);
     modules[0] = m;
@@ -2823,6 +3204,8 @@ test "host function sees null memory from memory-less caller" {
         .mems = &.{},
         .globals = &.{},
         .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
         .exports = &.{},
         .start = null,
     };

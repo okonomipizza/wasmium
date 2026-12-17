@@ -25,7 +25,7 @@ pub const magic: []const u8 = "wsmp";
 ///   - v1: 初期版（MVP のみ）。
 ///   - v2: reference types 対応（ValType / Value / Table に funcref/externref、
 ///         Elem に式形式、TableType に要素型を追加）。
-pub const format_version: u32 = 2;
+pub const format_version: u32 = 3;
 
 /// ヘッダの TLV セクション種別。
 const SECTION_ENGINE_VERSION: u8 = 1;
@@ -206,6 +206,12 @@ fn writeStoreBody(w: *Writer, s: *const Store) SerializeError!void {
 
     try w.int(u32, @intCast(s.tables.items.len));
     for (s.tables.items) |t| try writeTable(w, t);
+
+    try w.int(u32, @intCast(s.datas.items.len));
+    for (s.datas.items) |d| try writeData(w, d);
+
+    try w.int(u32, @intCast(s.elems.items.len));
+    for (s.elems.items) |e| try writeElem(w, e);
 }
 
 fn writeFunc(w: *Writer, f: store.FuncInst) std.mem.Allocator.Error!void {
@@ -292,6 +298,16 @@ fn writeTable(w: *Writer, t: store.TableInst) SerializeError!void {
     }
 }
 
+fn writeData(w: *Writer, d: store.DataInst) std.mem.Allocator.Error!void {
+    try w.byte(@intFromBool(d.dropped));
+    try writeBlob(w, d.bytes);
+}
+
+fn writeElem(w: *Writer, e: store.ElemInst) std.mem.Allocator.Error!void {
+    try w.byte(@intFromBool(e.dropped));
+    try writeU32Slice(w, e.funcs);
+}
+
 // ---- 読み取り補助 ---------------------------------------------------------
 
 const Reader = struct {
@@ -358,6 +374,15 @@ fn decodeValType(b: u8) DeserializeError!ValType {
     };
 }
 
+fn decodeSegMode(b: u8) DeserializeError!module.SegMode {
+    return switch (b) {
+        @intFromEnum(module.SegMode.active) => .active,
+        @intFromEnum(module.SegMode.passive) => .passive,
+        @intFromEnum(module.SegMode.declarative) => .declarative,
+        else => error.InvalidValType,
+    };
+}
+
 fn skipSections(header: []const u8) DeserializeError!void {
     var hr = Reader{ .bytes = header };
     while (hr.remaining() > 0) {
@@ -394,6 +419,18 @@ fn readStoreBody(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeErr
     i = 0;
     while (i < tables_len) : (i += 1) {
         try readTable(alloc, r, s);
+    }
+
+    const datas_len = try r.int(u32);
+    i = 0;
+    while (i < datas_len) : (i += 1) {
+        try readData(alloc, r, s);
+    }
+
+    const elems_len = try r.int(u32);
+    i = 0;
+    while (i < elems_len) : (i += 1) {
+        try readElem(alloc, r, s);
     }
 }
 
@@ -473,6 +510,20 @@ fn readTable(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!v
         // externref テーブルは直列化されない（writeTable が error を返す）。
         else => return error.InvalidValType,
     }
+}
+
+fn readData(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
+    const dropped = try r.boolean();
+    const bytes = try readBlob(alloc, r);
+    errdefer alloc.free(bytes);
+    try s.datas.append(alloc, .{ .bytes = bytes, .dropped = dropped });
+}
+
+fn readElem(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
+    const dropped = try r.boolean();
+    const funcs = try readU32Slice(alloc, r);
+    errdefer alloc.free(funcs);
+    try s.elems.append(alloc, .{ .funcs = funcs, .dropped = dropped });
 }
 
 // ---- Module / Instance / WasiCtx の直列化 ---------------------------------
@@ -611,6 +662,7 @@ fn writeModuleBody(w: *Writer, m: *const Module) std.mem.Allocator.Error!void {
 
     try w.int(u32, @intCast(m.elems.len));
     for (m.elems) |e| {
+        try w.byte(@intFromEnum(e.mode));
         try w.int(u32, e.table_idx);
         try writeBlob(w, e.offset);
         switch (e.init) {
@@ -628,8 +680,17 @@ fn writeModuleBody(w: *Writer, m: *const Module) std.mem.Allocator.Error!void {
 
     try w.int(u32, @intCast(m.data.len));
     for (m.data) |d| {
+        try w.byte(@intFromEnum(d.mode));
+        try w.int(u32, d.mem_idx);
         try writeBlob(w, d.offset);
         try writeBlob(w, d.bytes);
+    }
+
+    if (m.data_count) |dc| {
+        try w.byte(1);
+        try w.int(u32, dc);
+    } else {
+        try w.byte(0);
     }
 }
 
@@ -640,6 +701,8 @@ fn writeInstanceBody(w: *Writer, inst: *const Instance) std.mem.Allocator.Error!
     try writeU32Slice(w, inst.mems);
     try writeU32Slice(w, inst.globals);
     try writeU32Slice(w, inst.tables);
+    try writeU32Slice(w, inst.data);
+    try writeU32Slice(w, inst.elems);
 
     try w.int(u32, @intCast(inst.exports.len));
     for (inst.exports) |e| try writeExtern(w, e.value);
@@ -795,6 +858,7 @@ fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
 
     const elems = try a.alloc(module.Elem, try r.count());
     for (elems) |*e| {
+        e.mode = try decodeSegMode(try r.byte());
         e.table_idx = try r.int(u32);
         e.offset = try readBlob(a, r);
         e.init = switch (try r.byte()) {
@@ -811,9 +875,13 @@ fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
 
     const data = try a.alloc(module.Data, try r.count());
     for (data) |*d| {
+        d.mode = try decodeSegMode(try r.byte());
+        d.mem_idx = try r.int(u32);
         d.offset = try readBlob(a, r);
         d.bytes = try readBlob(a, r);
     }
+
+    const data_count = if (try r.boolean()) try r.int(u32) else null;
 
     return .{
         .types = types,
@@ -827,6 +895,7 @@ fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
         .bodies = bodies,
         .elems = elems,
         .data = data,
+        .data_count = data_count,
     };
 }
 
@@ -841,6 +910,10 @@ fn readInstanceBody(alloc: std.mem.Allocator, r: *Reader, m: *const Module) Dese
     errdefer alloc.free(globals);
     const tables = try readU32Slice(alloc, r);
     errdefer alloc.free(tables);
+    const data = try readU32Slice(alloc, r);
+    errdefer alloc.free(data);
+    const elems = try readU32Slice(alloc, r);
+    errdefer alloc.free(elems);
 
     const exports = try alloc.alloc(instance.ExportInst, try r.count());
     errdefer alloc.free(exports);
@@ -856,6 +929,8 @@ fn readInstanceBody(alloc: std.mem.Allocator, r: *Reader, m: *const Module) Dese
         .mems = mems,
         .globals = globals,
         .tables = tables,
+        .data = data,
+        .elems = elems,
         .exports = exports,
         .start = start,
     };
@@ -1094,12 +1169,26 @@ fn validateEngine(s: *const Store, loaded: []const Loaded) DeserializeError!void
         if (inst.mems.len != imported_mems + m.mems.len) return error.InvalidMappingLength;
         if (inst.globals.len != imported_globals + m.globals.len) return error.InvalidMappingLength;
         if (inst.tables.len != imported_tables + m.tables.len) return error.InvalidMappingLength;
+        if (inst.data.len != m.data.len) return error.InvalidMappingLength;
+        if (inst.elems.len != m.elems.len) return error.InvalidMappingLength;
+        if (m.data_count) |dc| {
+            if (dc != m.data.len) return error.InvalidMappingLength;
+        }
 
         // マッピング配列の各値（Store アドレス）が範囲内。
         for (inst.funcs) |a| if (a >= s.funcs.items.len) return error.InvalidAddress;
         for (inst.mems) |a| if (a >= s.mems.items.len) return error.InvalidAddress;
         for (inst.globals) |a| if (a >= s.globals.items.len) return error.InvalidAddress;
         for (inst.tables) |a| if (a >= s.tables.items.len) return error.InvalidAddress;
+        for (inst.data) |a| if (a >= s.datas.items.len) return error.InvalidAddress;
+        for (inst.elems) |a| if (a >= s.elems.items.len) return error.InvalidAddress;
+
+        // 要素セグメントの funcidx がモジュールの関数インデックス空間内。
+        for (inst.elems) |a| {
+            for (s.elems.items[a].funcs) |fidx| {
+                if (fidx >= inst.funcs.len) return error.InvalidAddress;
+            }
+        }
 
         // エクスポート値が指す Store アドレスが範囲内。
         for (inst.exports) |e| try validateExtern(s, e.value);
@@ -1333,7 +1422,9 @@ test "deserialize rejects trailing data inside payload" {
     var payload = std.ArrayList(u8).empty;
     defer payload.deinit(testing.allocator);
     var pw = Writer{ .alloc = testing.allocator, .list = &payload };
-    // 空の store body（4 リストとも長さ 0）+ 余分な 1 バイト。
+    // 空の store body（6 リストとも長さ 0）+ 余分な 1 バイト。
+    try pw.int(u32, 0);
+    try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
@@ -1378,10 +1469,12 @@ test "unknown TLV section is skipped" {
     try w.int(u32, @intCast(header.items.len));
     try w.bytes(header.items);
 
-    // 空の Store（4 リストとも長さ 0）。
+    // 空の Store（6 リストとも長さ 0）。
     var payload = std.ArrayList(u8).empty;
     defer payload.deinit(testing.allocator);
     var pw = Writer{ .alloc = testing.allocator, .list = &payload };
+    try pw.int(u32, 0);
+    try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
@@ -1437,6 +1530,8 @@ fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded:
     _ = try s.allocateMem(.{ .limits = .{ .min = 1, .max = null } });
     _ = try s.allocateGlobal(.{ .value = .{ .i32 = 42 }, .mutable = true });
     _ = try s.allocateTable(.{ .elem_type = .funcref, .limits = .{ .min = 1, .max = null } });
+    _ = try s.allocateData("hello", false);
+    _ = try s.allocateElem(&.{0}, false);
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
@@ -1459,6 +1554,10 @@ fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded:
     exports[3] = .{ .name = "g", .desc = .{ .global = 0 } };
     const bodies = try a.alloc(module.FunctionBody, 1);
     bodies[0] = .{ .locals = &.{}, .code = &.{0x0B} };
+    const elems = try a.alloc(module.Elem, 1);
+    elems[0] = .{ .mode = .passive, .table_idx = 0, .offset = &.{}, .init = .{ .funcs = &.{0} } };
+    const data = try a.alloc(module.Data, 1);
+    data[0] = .{ .mode = .passive, .mem_idx = 0, .offset = &.{}, .bytes = "hello" };
 
     const m = Module{
         .types = types,
@@ -1470,8 +1569,9 @@ fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded:
         .exports = exports,
         .start = null,
         .bodies = bodies,
-        .elems = &.{},
-        .data = &.{},
+        .elems = elems,
+        .data = data,
+        .data_count = 1,
     };
 
     const ifuncs = try alloc.alloc(u32, 1);
@@ -1482,6 +1582,10 @@ fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded:
     iglobals[0] = 0;
     const itables = try alloc.alloc(u32, 1);
     itables[0] = 0;
+    const idata = try alloc.alloc(u32, 1);
+    idata[0] = 0;
+    const ielems = try alloc.alloc(u32, 1);
+    ielems[0] = 0;
     const iexports = try alloc.alloc(instance.ExportInst, 4);
     iexports[0] = .{ .name = "f", .value = .{ .func = 0 } };
     iexports[1] = .{ .name = "t", .value = .{ .table = 0 } };
@@ -1493,6 +1597,8 @@ fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded:
         .mems = imems,
         .globals = iglobals,
         .tables = itables,
+        .data = idata,
+        .elems = ielems,
         .exports = iexports,
         .start = null,
     };
@@ -1531,6 +1637,12 @@ test "roundtrip engine snapshot" {
     try testing.expectEqual(@as(usize, 1), d.store.globals.items.len);
     try testing.expect(sample.store.globals.items[0].value.eql(d.store.globals.items[0].value));
     try testing.expectEqual(@as(usize, 1), d.store.tables.items.len);
+    try testing.expectEqual(@as(usize, 1), d.store.datas.items.len);
+    try testing.expectEqualSlices(u8, "hello", d.store.datas.items[0].bytes);
+    try testing.expectEqual(false, d.store.datas.items[0].dropped);
+    try testing.expectEqual(@as(usize, 1), d.store.elems.items.len);
+    try testing.expectEqualSlices(u32, &.{0}, d.store.elems.items[0].funcs);
+    try testing.expectEqual(false, d.store.elems.items[0].dropped);
 
     // loaded。
     try testing.expectEqual(@as(usize, 1), d.loaded.items.len);
@@ -1550,6 +1662,17 @@ test "roundtrip engine snapshot" {
     try testing.expectEqual(@as(usize, 1), inst.mems.len);
     try testing.expectEqual(@as(usize, 1), inst.globals.len);
     try testing.expectEqual(@as(usize, 1), inst.tables.len);
+    try testing.expectEqual(@as(usize, 1), m.elems.len);
+    try testing.expectEqual(module.SegMode.passive, m.elems[0].mode);
+    try testing.expectEqualSlices(u32, &.{0}, m.elems[0].init.funcs);
+    try testing.expectEqual(@as(usize, 1), m.data.len);
+    try testing.expectEqual(module.SegMode.passive, m.data[0].mode);
+    try testing.expectEqualSlices(u8, "hello", m.data[0].bytes);
+    try testing.expectEqual(@as(?u32, 1), m.data_count);
+    try testing.expectEqual(@as(usize, 1), inst.data.len);
+    try testing.expectEqual(@as(u32, 0), inst.data[0]);
+    try testing.expectEqual(@as(usize, 1), inst.elems.len);
+    try testing.expectEqual(@as(u32, 0), inst.elems[0]);
     try testing.expectEqual(@as(usize, 4), inst.exports.len);
     try testing.expectEqualStrings("g", inst.exports[3].name);
     try testing.expectEqual(@as(?u32, null), inst.start);

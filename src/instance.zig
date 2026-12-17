@@ -11,6 +11,8 @@ const FuncAddr = store.FuncAddr;
 const MemAddr = store.MemAddr;
 const GlobalAddr = store.GlobalAddr;
 const TableAddr = store.TableAddr;
+const DataAddr = store.DataAddr;
+const ElemAddr = store.ElemAddr;
 
 pub const Error = error{
     /// 解決済みインポートの個数が module.imports と一致しない。
@@ -65,6 +67,8 @@ pub const Instance = struct {
     mems: []const MemAddr,
     globals: []const GlobalAddr,
     tables: []const TableAddr,
+    data: []const DataAddr,
+    elems: []const ElemAddr,
     exports: []const ExportInst,
     /// start セクションの関数（存在すれば解決済みアドレス）。
     start: ?FuncAddr,
@@ -76,6 +80,8 @@ pub const Instance = struct {
         alloc.free(self.mems);
         alloc.free(self.globals);
         alloc.free(self.tables);
+        alloc.free(self.data);
+        alloc.free(self.elems);
         alloc.free(self.exports);
     }
 };
@@ -133,6 +139,10 @@ pub fn instantiate(
     errdefer alloc.free(globals);
     const tables = try alloc.alloc(TableAddr, imported_tables + m.tables.len);
     errdefer alloc.free(tables);
+    const data = try alloc.alloc(DataAddr, m.data.len);
+    errdefer alloc.free(data);
+    const elems = try alloc.alloc(ElemAddr, m.elems.len);
+    errdefer alloc.free(elems);
 
     // インポートを順に解決（種類の整合を確認しつつマッピングへ書き込む）。
     var fi: usize = 0;
@@ -191,9 +201,30 @@ pub fn instantiate(
         tables[imported_tables + i] = try st.allocateTable(tt);
     }
 
-    // 要素セグメントを適用する（アクティブセグメント）。
+    // 要素セグメントを実体化する（index 空間を確立）。
+    // アクティブ・declarative は即時適用後に dropped になり内容は不要なので空列を保持する。
+    // passive の funcidx 列は table.init 実行時の解決用に保持する。
+    for (m.elems, 0..) |elem, i| {
+        // declarative セグメントは関数参照の宣言が目的なので、funcidx をここで検証する。
+        if (elem.mode == .declarative) {
+            switch (elem.init) {
+                .funcs => |f| for (f) |fidx| {
+                    if (fidx >= funcs.len) return error.InvalidFuncIndex;
+                },
+                .exprs => {},
+            }
+        }
+        const seg_funcs: []const u32 = switch (elem.init) {
+            .funcs => |f| if (elem.mode == .passive) f else &.{},
+            .exprs => &.{},
+        };
+        elems[i] = try st.allocateElem(seg_funcs, elem.mode != .passive);
+    }
+
+    // アクティブ要素セグメントを即時適用する。
     // この時点で全グローバルが初期化済みなので、オフセット式は任意のグローバルを参照できる。
     for (m.elems) |elem| {
+        if (elem.mode != .active) continue;
         if (tables.len == 0) return error.NoTable;
         if (elem.table_idx >= tables.len) return error.InvalidTableIndex;
         const offset_val = try evalConstExpr(st, funcs, globals, globals.len, elem.offset);
@@ -242,15 +273,22 @@ pub fn instantiate(
         }
     }
 
-    // データセグメントを適用する（MVP: メモリ 0 へのアクティブセグメント）。
+    // データセグメントを実体化する。アクティブは適用後に dropped になり内容は不要なので空列を保持。
+    for (m.data, 0..) |seg, i| {
+        const bytes: []const u8 = if (seg.mode == .active) &.{} else seg.bytes;
+        data[i] = try st.allocateData(bytes, seg.mode == .active);
+    }
+
+    // アクティブデータセグメントを即時適用する。
     for (m.data) |seg| {
-        if (mems.len == 0) return error.NoMemory;
+        if (seg.mode != .active) continue;
+        if (seg.mem_idx >= mems.len) return error.NoMemory;
         const offset_val = try evalConstExpr(st, funcs, globals, globals.len, seg.offset);
         const offset: u32 = switch (offset_val) {
             .i32 => |x| if (x < 0) return error.DataOutOfBounds else @intCast(x),
             else => return error.DataOffsetNotI32,
         };
-        const mem = st.mem(mems[0]);
+        const mem = st.mem(mems[seg.mem_idx]);
         const base: usize = @intCast(offset);
         if (base + seg.bytes.len > mem.data.len) return error.DataOutOfBounds;
         @memcpy(mem.data[base .. base + seg.bytes.len], seg.bytes);
@@ -274,6 +312,8 @@ pub fn instantiate(
         .mems = mems,
         .globals = globals,
         .tables = tables,
+        .data = data,
+        .elems = elems,
         .exports = exports,
         .start = start_addr,
     };

@@ -142,12 +142,14 @@ pub const Engine = struct {
         const pre_mems = self.store.mems.items.len;
         const pre_globals = self.store.globals.items.len;
         const pre_tables = self.store.tables.items.len;
+        const pre_datas = self.store.datas.items.len;
+        const pre_elems = self.store.elems.items.len;
 
         const inst = try instance.instantiate(self.alloc, &self.store, module_idx, &m, imports);
         var inst_mut = inst;
         errdefer {
             inst_mut.deinit(self.alloc);
-            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables);
+            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems);
         }
 
         try self.loaded.append(self.alloc, .{ .arena = arena, .module = m, .instance = inst });

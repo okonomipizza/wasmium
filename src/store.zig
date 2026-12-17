@@ -17,6 +17,8 @@ pub const FuncAddr = u32;
 pub const MemAddr = u32;
 pub const GlobalAddr = u32;
 pub const TableAddr = u32;
+pub const DataAddr = u32;
+pub const ElemAddr = u32;
 
 /// wasm のメモリページサイズ（64 KiB）。
 pub const PAGE_SIZE: u64 = 65536;
@@ -50,6 +52,21 @@ pub const MemInst = struct {
 pub const GlobalInst = struct {
     value: Value,
     mutable: bool,
+};
+
+/// データセグメントインスタンス。`bytes` は Store が所有する複製。
+pub const DataInst = struct {
+    bytes: []u8,
+    /// data.drop 済み、またはアクティブ適用済み（即時適用後に dropped になる）。
+    dropped: bool,
+};
+
+/// 要素セグメントインスタンス（funcidx 形式）。`funcs` はモジュール関数
+/// インデックスの列で、table.init 実行時に FuncAddr へ解決する。
+pub const ElemInst = struct {
+    funcs: []u32,
+    /// elem.drop 済み、またはアクティブ適用済み。
+    dropped: bool,
 };
 
 /// テーブルインスタンス。`type.elem_type` に応じて funcref / externref の
@@ -95,6 +112,8 @@ pub const Store = struct {
     mems: std.ArrayList(MemInst),
     globals: std.ArrayList(GlobalInst),
     tables: std.ArrayList(TableInst),
+    datas: std.ArrayList(DataInst),
+    elems: std.ArrayList(ElemInst),
 
     /// デシリアライズ（snapshot 復元）で生成した `FuncInst.type` の
     /// params/results を所有するための arena。通常運用では未使用
@@ -109,6 +128,8 @@ pub const Store = struct {
             .mems = .empty,
             .globals = .empty,
             .tables = .empty,
+            .datas = .empty,
+            .elems = .empty,
             .type_arena = std.heap.ArenaAllocator.init(alloc),
         };
     }
@@ -121,10 +142,18 @@ pub const Store = struct {
         for (self.tables.items) |t| {
             freeTableElements(self.alloc, t.elements);
         }
+        for (self.datas.items) |d| {
+            self.alloc.free(d.bytes);
+        }
+        for (self.elems.items) |e| {
+            self.alloc.free(e.funcs);
+        }
         self.mems.deinit(self.alloc);
         self.funcs.deinit(self.alloc);
         self.globals.deinit(self.alloc);
         self.tables.deinit(self.alloc);
+        self.datas.deinit(self.alloc);
+        self.elems.deinit(self.alloc);
         self.type_arena.deinit();
     }
 
@@ -149,9 +178,9 @@ pub const Store = struct {
     /// ゼロ初期化されたデータを確保する。
     pub fn allocateMem(self: *Store, mem_type: MemType) std.mem.Allocator.Error!MemAddr {
         const min_bytes: usize = @intCast(mem_type.limits.min * PAGE_SIZE);
-        const data = try self.alloc.alloc(u8, min_bytes);
-        @memset(data, 0);
-        try self.mems.append(self.alloc, .{ .type = mem_type, .data = data });
+        const mem_data = try self.alloc.alloc(u8, min_bytes);
+        @memset(mem_data, 0);
+        try self.mems.append(self.alloc, .{ .type = mem_type, .data = mem_data });
         return @intCast(self.mems.items.len - 1);
     }
 
@@ -183,21 +212,45 @@ pub const Store = struct {
         return @intCast(self.tables.items.len - 1);
     }
 
-    /// インスタンス化が途中で失敗した際に、追加した関数/メモリ/グローバル/テーブルを
-    /// 指定の長さまで巻き戻す。余分なメモリデータとテーブル要素も解放する。
+    /// データセグメントインスタンスを追加し、そのアドレスを返す。
+    /// `bytes` は Store 所有の複製として確保する（Module アリーナとは独立）。
+    pub fn allocateData(self: *Store, bytes: []const u8, dropped: bool) std.mem.Allocator.Error!DataAddr {
+        const owned = try self.alloc.dupe(u8, bytes);
+        errdefer self.alloc.free(owned);
+        try self.datas.append(self.alloc, .{ .bytes = owned, .dropped = dropped });
+        return @intCast(self.datas.items.len - 1);
+    }
+
+    /// 要素セグメントインスタンス（funcidx 列）を追加し、そのアドレスを返す。
+    /// `funcs` は Store 所有の複製として確保する。
+    pub fn allocateElem(self: *Store, funcs: []const u32, dropped: bool) std.mem.Allocator.Error!ElemAddr {
+        const owned = try self.alloc.dupe(u32, funcs);
+        errdefer self.alloc.free(owned);
+        try self.elems.append(self.alloc, .{ .funcs = owned, .dropped = dropped });
+        return @intCast(self.elems.items.len - 1);
+    }
+
+    /// インスタンス化が途中で失敗した際に、追加した関数/メモリ/グローバル/テーブル/
+    /// データ/要素セグメントを指定の長さまで巻き戻す。余分な所有バッファも解放する。
     pub fn rollbackTo(
         self: *Store,
         funcs_len: usize,
         mems_len: usize,
         globals_len: usize,
         tables_len: usize,
+        datas_len: usize,
+        elems_len: usize,
     ) void {
         for (self.mems.items[mems_len..]) |m| self.alloc.free(m.data);
         for (self.tables.items[tables_len..]) |t| freeTableElements(self.alloc, t.elements);
+        for (self.datas.items[datas_len..]) |d| self.alloc.free(d.bytes);
+        for (self.elems.items[elems_len..]) |e| self.alloc.free(e.funcs);
         self.funcs.shrinkRetainingCapacity(funcs_len);
         self.mems.shrinkRetainingCapacity(mems_len);
         self.globals.shrinkRetainingCapacity(globals_len);
         self.tables.shrinkRetainingCapacity(tables_len);
+        self.datas.shrinkRetainingCapacity(datas_len);
+        self.elems.shrinkRetainingCapacity(elems_len);
     }
 
     pub fn func(self: *Store, addr: FuncAddr) *FuncInst {
@@ -214,6 +267,14 @@ pub const Store = struct {
 
     pub fn table(self: *Store, addr: TableAddr) *TableInst {
         return &self.tables.items[addr];
+    }
+
+    pub fn data(self: *Store, addr: DataAddr) *DataInst {
+        return &self.datas.items[addr];
+    }
+
+    pub fn elem(self: *Store, addr: ElemAddr) *ElemInst {
+        return &self.elems.items[addr];
     }
 
     /// メモリを delta ページ分拡張し、成功すれば旧サイズ（ページ数）を返す。
@@ -343,7 +404,7 @@ test "rollbackTo removes added entries" {
     try testing.expectEqual(@as(usize, 1), s.globals.items.len);
     try testing.expectEqual(@as(usize, 1), s.tables.items.len);
 
-    s.rollbackTo(0, 0, 0, 0);
+    s.rollbackTo(0, 0, 0, 0, 0, 0);
 
     try testing.expectEqual(@as(usize, 0), s.funcs.items.len);
     try testing.expectEqual(@as(usize, 0), s.mems.items.len);

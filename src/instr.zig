@@ -59,6 +59,24 @@ pub const CallIndirect = struct {
     table_idx: u32,
 };
 
+/// memory.init の即値（dataidx + memidx）。
+pub const MemoryInit = struct {
+    data_idx: u32,
+    mem_idx: u32,
+};
+
+/// table.init の即値（elemidx + tableidx）。
+pub const TableInit = struct {
+    elem_idx: u32,
+    table_idx: u32,
+};
+
+/// table.copy の即値（dst tableidx + src tableidx）。
+pub const TableCopy = struct {
+    dst: u32,
+    src: u32,
+};
+
 /// デコード済みの 1 命令。
 ///
 /// block / loop / if は対応する end / else のリストインデックスを保持する
@@ -130,9 +148,14 @@ pub const Instruction = union(enum) {
     memory_grow,
     memory_fill,
     memory_copy,
+    memory_init: MemoryInit,
+    data_drop: u32,
     table_grow: u32,
     table_size: u32,
     table_fill: u32,
+    table_init: TableInit,
+    elem_drop: u32,
+    table_copy: TableCopy,
 
     // constant
     i32_const: i32,
@@ -635,6 +658,8 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
                 0x05 => .i64_trunc_sat_f32_u,
                 0x06 => .i64_trunc_sat_f64_s,
                 0x07 => .i64_trunc_sat_f64_u,
+                0x08 => .{ .memory_init = .{ .data_idx = try r.readUleb32(), .mem_idx = try r.readUleb32() } },
+                0x09 => .{ .data_drop = try r.readUleb32() },
                 0x0A => c: { // memory.copy (dst memidx, src memidx)
                     _ = try r.readUleb32();
                     _ = try r.readUleb32();
@@ -644,6 +669,9 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
                     _ = try r.readUleb32();
                     break :f .memory_fill;
                 },
+                0x0C => .{ .table_init = .{ .elem_idx = try r.readUleb32(), .table_idx = try r.readUleb32() } },
+                0x0D => .{ .elem_drop = try r.readUleb32() },
+                0x0E => .{ .table_copy = .{ .dst = try r.readUleb32(), .src = try r.readUleb32() } },
                 0x0F => .{ .table_grow = try r.readUleb32() },
                 0x10 => .{ .table_size = try r.readUleb32() },
                 0x11 => .{ .table_fill = try r.readUleb32() },
@@ -769,6 +797,26 @@ test "decode bulk memory ops" {
     try testing.expect(insns[1] == .memory_fill);
 }
 
+test "decode bulk memory segments and table copy" {
+    // memory.init 0 0; data.drop 0; table.init 0 0; elem.drop 0; table.copy 0 1; end
+    const code = [_]u8{
+        0xFC, 0x08, 0x00, 0x00,
+        0xFC, 0x09, 0x00, 0xFC,
+        0x0C, 0x00, 0x00, 0xFC,
+        0x0D, 0x00, 0xFC, 0x0E,
+        0x00, 0x01, 0x0B,
+    };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 6), insns.len);
+    try testing.expectEqual(Instruction{ .memory_init = .{ .data_idx = 0, .mem_idx = 0 } }, insns[0]);
+    try testing.expectEqual(Instruction{ .data_drop = 0 }, insns[1]);
+    try testing.expectEqual(Instruction{ .table_init = .{ .elem_idx = 0, .table_idx = 0 } }, insns[2]);
+    try testing.expectEqual(Instruction{ .elem_drop = 0 }, insns[3]);
+    try testing.expectEqual(Instruction{ .table_copy = .{ .dst = 0, .src = 1 } }, insns[4]);
+}
+
 test "decode trunc_sat opcodes" {
     // 0xFC 0x00..0x07 を 8 命令へ正しく対応づける。
     const subops = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 };
@@ -792,8 +840,8 @@ test "decode trunc_sat opcodes" {
 }
 
 test "decode rejects unknown 0xFC subopcode" {
-    // 0xFC 0x08（memory.init）は本 plan 対象外で依然 UnsupportedOpcode。
-    const code = [_]u8{ 0xFC, 0x08, 0x00, 0x00, 0x0B };
+    // 0xFC 0x12 は未定義。UnsupportedOpcode。
+    const code = [_]u8{ 0xFC, 0x12, 0x00, 0x0B };
     try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
 }
 

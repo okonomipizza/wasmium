@@ -34,6 +34,7 @@ pub const Error = error{
     InvalidConstExpr,
     UnsupportedElemKind,
     UnsupportedDataKind,
+    DataCountMismatch,
     NameNotUtf8,
     InvalidValueType,
 } || reader.Error || std.mem.Allocator.Error;
@@ -60,6 +61,7 @@ pub const Decoder = struct {
     bodies: std.ArrayList(FunctionBody),
     elems: std.ArrayList(Elem),
     data: std.ArrayList(Data),
+    data_count: ?u32 = null,
 
     pub fn init(alloc: std.mem.Allocator, bytes: []const u8) Decoder {
         return .{
@@ -76,6 +78,7 @@ pub const Decoder = struct {
             .bodies = .empty,
             .elems = .empty,
             .data = .empty,
+            .data_count = null,
         };
     }
 
@@ -102,12 +105,17 @@ pub const Decoder = struct {
                 6 => try self.readGlobalSection(&sr),
                 7 => try self.readExportSection(&sr),
                 8 => try self.readStartSection(&sr),
-                // data count(12) / tag(13): 後回しでスキップ
+                // data count(12) はメモリ初期化命令のため先読みして保持
                 9 => try self.readElemSection(&sr),
                 10 => try self.readCodeSection(&sr),
                 11 => try self.readDataSection(&sr),
+                12 => try self.readDataCountSection(&sr),
                 else => {},
             }
+        }
+
+        if (self.data_count) |dc| {
+            if (dc != self.data.items.len) return error.DataCountMismatch;
         }
 
         return .{
@@ -122,6 +130,7 @@ pub const Decoder = struct {
             .bodies = try self.bodies.toOwnedSlice(self.alloc),
             .elems = try self.elems.toOwnedSlice(self.alloc),
             .data = try self.data.toOwnedSlice(self.alloc),
+            .data_count = self.data_count,
         };
     }
 
@@ -217,8 +226,8 @@ pub const Decoder = struct {
         const count = try sr.readUleb32();
         for (0..count) |_| {
             const flags = try sr.readUleb32();
-            // flag 0（アクティブ・table 0・funcidx 列）と flag 4（アクティブ・式形式）のみ。
-            // その他の形式（passive/declarative/その他 funcidx 形式）は bulk memory と共に後回し。
+            // flag 0/4/6（アクティブ）に加え、bulk memory の flag 1（passive funcidx）/
+            // flag 2（アクティブ table 指定 funcidx）/flag 3（declarative funcidx）に対応。
             switch (flags) {
                 0 => {
                     const offset = try self.readConstExpr(sr);
@@ -228,8 +237,56 @@ pub const Decoder = struct {
                         f.* = try sr.readUleb32();
                     }
                     try self.elems.append(self.alloc, .{
+                        .mode = .active,
                         .table_idx = 0,
                         .offset = offset,
+                        .init = .{ .funcs = funcs },
+                    });
+                },
+                1 => {
+                    // passive・reftype・funcidx 列（tableidx/offset 即値は無い）。
+                    try self.readRefType(sr);
+                    const n = try sr.readUleb32();
+                    const funcs = try self.alloc.alloc(u32, n);
+                    for (funcs) |*f| {
+                        f.* = try sr.readUleb32();
+                    }
+                    try self.elems.append(self.alloc, .{
+                        .mode = .passive,
+                        .table_idx = 0,
+                        .offset = &.{},
+                        .init = .{ .funcs = funcs },
+                    });
+                },
+                2 => {
+                    // アクティブ・table 指定・funcidx 列（tableidx + offset 式 + reftype + funcidx 列）。
+                    const table_idx = try sr.readUleb32();
+                    const offset = try self.readConstExpr(sr);
+                    try self.readRefType(sr);
+                    const n = try sr.readUleb32();
+                    const funcs = try self.alloc.alloc(u32, n);
+                    for (funcs) |*f| {
+                        f.* = try sr.readUleb32();
+                    }
+                    try self.elems.append(self.alloc, .{
+                        .mode = .active,
+                        .table_idx = table_idx,
+                        .offset = offset,
+                        .init = .{ .funcs = funcs },
+                    });
+                },
+                3 => {
+                    // declarative・reftype・funcidx 列（tableidx/offset 即値は無い）。
+                    try self.readRefType(sr);
+                    const n = try sr.readUleb32();
+                    const funcs = try self.alloc.alloc(u32, n);
+                    for (funcs) |*f| {
+                        f.* = try sr.readUleb32();
+                    }
+                    try self.elems.append(self.alloc, .{
+                        .mode = .declarative,
+                        .table_idx = 0,
+                        .offset = &.{},
                         .init = .{ .funcs = funcs },
                     });
                 },
@@ -242,6 +299,7 @@ pub const Decoder = struct {
                         e.* = try self.readConstExpr(sr);
                     }
                     try self.elems.append(self.alloc, .{
+                        .mode = .active,
                         .table_idx = 0,
                         .offset = offset,
                         .init = .{ .exprs = exprs },
@@ -265,6 +323,7 @@ pub const Decoder = struct {
                         e.* = try self.readConstExpr(sr);
                     }
                     try self.elems.append(self.alloc, .{
+                        .mode = .active,
                         .table_idx = table_idx,
                         .offset = offset,
                         .init = .{ .exprs = exprs },
@@ -280,17 +339,34 @@ pub const Decoder = struct {
         const count = try sr.readUleb32();
         for (0..count) |_| {
             const flags = try sr.readUleb32();
-            // MVP は flag 0（アクティブ・memory 0・オフセット const 式 + バイト列）のみ。
-            // その他の形式（passive/memory 指定）は bulk memory と共に後回し。
             switch (flags) {
                 0 => {
+                    // アクティブ・memory 0（offset 式 + バイト列）。
                     const offset = try self.readConstExpr(sr);
                     const bytes = try self.alloc.dupe(u8, try sr.readByteVec());
-                    try self.data.append(self.alloc, .{ .offset = offset, .bytes = bytes });
+                    try self.data.append(self.alloc, .{ .mode = .active, .mem_idx = 0, .offset = offset, .bytes = bytes });
+                },
+                1 => {
+                    // passive（バイト列のみ）。
+                    const bytes = try self.alloc.dupe(u8, try sr.readByteVec());
+                    try self.data.append(self.alloc, .{ .mode = .passive, .mem_idx = 0, .offset = &.{}, .bytes = bytes });
+                },
+                2 => {
+                    // アクティブ・memory 指定（memidx + offset 式 + バイト列）。
+                    const mem_idx = try sr.readUleb32();
+                    const offset = try self.readConstExpr(sr);
+                    const bytes = try self.alloc.dupe(u8, try sr.readByteVec());
+                    try self.data.append(self.alloc, .{ .mode = .active, .mem_idx = mem_idx, .offset = offset, .bytes = bytes });
                 },
                 else => return error.UnsupportedDataKind,
             }
         }
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    /// data count セクション（id 12）。data セグメント総数を保持する。
+    fn readDataCountSection(self: *Decoder, sr: *Reader) Error!void {
+        self.data_count = try sr.readUleb32();
         if (!sr.eof()) return error.SectionSizeMismatch;
     }
 
@@ -333,6 +409,15 @@ pub const Decoder = struct {
             l.val_type = try ValType.fromByte(try br.readByte());
         }
         return locals;
+    }
+
+    /// reftype 即値（0x70 funcref / 0x6F externref）を読み、受理検証する。
+    fn readRefType(self: *Decoder, sr: *Reader) Error!void {
+        _ = self;
+        switch (try sr.readByte()) {
+            0x70, 0x6F => {},
+            else => return error.UnsupportedTableElemType,
+        }
     }
 
     /// 定数式（初期化式）を読み、生バイト列（末尾 0x0B 含む）をコピーして返す。
@@ -534,7 +619,7 @@ test "decode elem section (active, flag 6, expr form with table and reftype)" {
 test "decode rejects unsupported elem kind" {
     const bytes = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
-        0x09, 0x04, 0x01, 0x01, 0x00, 0x00, // elem: 1, flag 1 (passive)
+        0x09, 0x04, 0x01, 0x05, 0x00, 0x00, // elem: 1, flag 5（passive 式形式。本スコープ外）
     };
     try testing.expectError(error.UnsupportedElemKind, decodeWith(&bytes));
 }
@@ -555,7 +640,102 @@ test "decode data section (active, flag 0)" {
 test "decode rejects unsupported data kind" {
     const bytes = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
-        0x0B, 0x02, 0x01, 0x01, // data: 1, flag 1 (passive)
+        0x0B, 0x02, 0x01, 0x03, // data: 1, flag 3（未定義）
     };
     try testing.expectError(error.UnsupportedDataKind, decodeWith(&bytes));
+}
+
+test "decode elem section (passive funcidx, flag 1)" {
+    // (elem funcref (ref.func 0)) 相当。flag 1 は reftype + funcidx 列（tableidx/offset 即値なし）。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x09, 0x05, 0x01, 0x01, 0x70, 0x01, 0x00, // elem: 1, flag 1, reftype 0x70, [0]
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.elems.len);
+    try testing.expectEqual(module.SegMode.passive, m.elems[0].mode);
+    try testing.expect(m.elems[0].init == .funcs);
+    try testing.expectEqual(@as(usize, 1), m.elems[0].init.funcs.len);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].init.funcs[0]);
+}
+
+test "decode elem section (active table funcidx, flag 2)" {
+    // (elem (table 0) (i32.const 0) funcref 0) 相当。flag 2 は tableidx + offset + reftype + funcidx 列。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x09, 0x09, 0x01, 0x02, 0x00, 0x41, 0x00, 0x0B, 0x70, 0x01, 0x00, // elem: flag 2, table 0, offset, reftype, [0]
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.elems.len);
+    try testing.expectEqual(module.SegMode.active, m.elems[0].mode);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].table_idx);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x00, 0x0B }, m.elems[0].offset);
+    try testing.expect(m.elems[0].init == .funcs);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].init.funcs[0]);
+}
+
+test "decode elem section (declarative funcidx, flag 3)" {
+    // (elem declare funcref 0) 相当。flag 3 は reftype + funcidx 列（tableidx/offset 即値なし）。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x09, 0x05, 0x01, 0x03, 0x70, 0x01, 0x00, // elem: 1, flag 3, reftype 0x70, [0]
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.elems.len);
+    try testing.expectEqual(module.SegMode.declarative, m.elems[0].mode);
+    try testing.expect(m.elems[0].init == .funcs);
+    try testing.expectEqual(@as(u32, 0), m.elems[0].init.funcs[0]);
+}
+
+test "decode data section (passive, flag 1)" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x0B, 0x08, 0x01, 0x01, 0x05, 0x68, 0x65, 0x6C, 0x6C, 0x6F, // data: 1, flag 1, "hello"
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.data.len);
+    try testing.expectEqual(module.SegMode.passive, m.data[0].mode);
+    try testing.expectEqualSlices(u8, "hello", m.data[0].bytes);
+}
+
+test "decode data section (active memidx, flag 2)" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x0B, 0x0C, 0x01, 0x02, 0x00, 0x41, 0x00, 0x0B, 0x05, 0x68, 0x65, 0x6C, 0x6C, 0x6F, // data: flag 2, mem 0, offset, "hello"
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.data.len);
+    try testing.expectEqual(module.SegMode.active, m.data[0].mode);
+    try testing.expectEqual(@as(u32, 0), m.data[0].mem_idx);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x00, 0x0B }, m.data[0].offset);
+    try testing.expectEqualSlices(u8, "hello", m.data[0].bytes);
+}
+
+test "decode data count section (id 12)" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x0C, 0x01, 0x01, // data count: 1
+        0x0B, 0x03, 0x01, 0x01, 0x00, // data: 1 passive, empty（カウント一致）
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    try testing.expectEqual(@as(?u32, 1), d.module.data_count);
+}
+
+test "decode data count mismatch" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x0C, 0x01, 0x02, // data count: 2（data セグメントは 0）
+    };
+    try testing.expectError(error.DataCountMismatch, decodeWith(&bytes));
 }

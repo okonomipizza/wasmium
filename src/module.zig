@@ -85,13 +85,25 @@ pub const FunctionBody = struct {
     code: []const u8,
 };
 
+/// データ/要素セグメントの適用モード。
+pub const SegMode = enum {
+    /// インスタンス化時に即時適用され、適用後は dropped になる。
+    active,
+    /// 実行時に memory.init / table.init から参照できる。
+    passive,
+    /// elem 専用。elem.drop のみ参照でき、table.init からは参照できない。
+    declarative,
+};
+
 /// 要素セグメントの初期化表現。
 pub const Elem = struct {
-    /// 適用先テーブルインデックス（flag 0/4 は 0（暗黙）、flag 6 は明示 tableidx）。
+    /// 適用モード。passive / declarative では table_idx / offset は使わない。
+    mode: SegMode,
+    /// 適用先テーブルインデックス（active のみ。flag 0/4 は 0、flag 6 は明示）。
     table_idx: u32,
-    /// オフセット（const 式）。
+    /// オフセット（const 式、active のみ）。
     offset: []const u8,
-    /// 要素の表現: funcidx ベクタ（flag 0）or 式ベクタ（flag 4/6）。
+    /// 要素の表現: funcidx ベクタ（flag 0/1/2/3）or 式ベクタ（flag 4/6）。
     init: Init,
 
     pub const Init = union(enum) {
@@ -102,10 +114,15 @@ pub const Elem = struct {
     };
 };
 
-/// データセグメント（MVP のアクティブ形式 flag 0 のみ）。
-/// メモリ 0 の `offset`（const 式）から `bytes` を書き込む。
+/// データセグメント。
 pub const Data = struct {
+    /// 適用モード。passive では mem_idx / offset は使わない。
+    mode: SegMode,
+    /// 適用先メモリインデックス（active のみ。flag 0 は 0、flag 2 は明示）。
+    mem_idx: u32,
+    /// オフセット（const 式、active のみ）。
     offset: []const u8,
+    /// データ本体。
     bytes: []const u8,
 };
 
@@ -129,6 +146,8 @@ pub const Module = struct {
     elems: []const Elem,
     /// データセグメント（data セクション）。
     data: []const Data,
+    /// data count セクションの値（セクション無しは null）。
+    data_count: ?u32,
 };
 
 const testing = std.testing;
