@@ -591,6 +591,14 @@ pub const Interpreter = struct {
                 .i64_extend8_s => try self.push(.{ .i64 = sext8(i64, self.popI64()) }),
                 .i64_extend16_s => try self.push(.{ .i64 = sext16(i64, self.popI64()) }),
                 .i64_extend32_s => try self.push(.{ .i64 = sext32(i64, self.popI64()) }),
+                .i32_trunc_sat_f32_s => try self.push(.{ .i32 = truncSatI32S(@floatCast(self.popF32())) }),
+                .i32_trunc_sat_f32_u => try self.push(.{ .i32 = truncSatI32U(@floatCast(self.popF32())) }),
+                .i32_trunc_sat_f64_s => try self.push(.{ .i32 = truncSatI32S(self.popF64()) }),
+                .i32_trunc_sat_f64_u => try self.push(.{ .i32 = truncSatI32U(self.popF64()) }),
+                .i64_trunc_sat_f32_s => try self.push(.{ .i64 = truncSatI64S(@floatCast(self.popF32())) }),
+                .i64_trunc_sat_f32_u => try self.push(.{ .i64 = truncSatI64U(@floatCast(self.popF32())) }),
+                .i64_trunc_sat_f64_s => try self.push(.{ .i64 = truncSatI64S(self.popF64()) }),
+                .i64_trunc_sat_f64_u => try self.push(.{ .i64 = truncSatI64U(self.popF64()) }),
             }
         }
     }
@@ -1083,6 +1091,31 @@ fn truncI64U(z: f64) Error!i64 {
     return @intFromFloat(z);
 }
 
+// trunc_sat 系: ゼロ方向へ丸めて [min, max] にクランプする（トラップしない）。
+// NaN は 0。符号なしは結果を N ビットのビット列として扱い、i32/i64 へ bitcast して返す。
+fn truncSatI32S(z: f64) i32 {
+    if (std.math.isNan(z)) return 0;
+    if (z >= 2147483648.0) return std.math.maxInt(i32);
+    if (z <= -2147483649.0) return std.math.minInt(i32);
+    return @intFromFloat(z);
+}
+fn truncSatI32U(z: f64) i32 {
+    if (std.math.isNan(z) or z <= -1.0) return 0;
+    if (z >= 4294967296.0) return @as(i32, -1); // 0xFFFFFFFF（max u32 のビット列）
+    return @bitCast(@as(u32, @intFromFloat(z)));
+}
+fn truncSatI64S(z: f64) i64 {
+    if (std.math.isNan(z)) return 0;
+    if (z >= 9223372036854775808.0) return std.math.maxInt(i64);
+    if (z < -9223372036854775808.0) return std.math.minInt(i64);
+    return @intFromFloat(z);
+}
+fn truncSatI64U(z: f64) i64 {
+    if (std.math.isNan(z) or z <= -1.0) return 0;
+    if (z >= 18446744073709551616.0) return @as(i64, -1); // 0xFFFFFFFFFFFFFFFF（max u64 のビット列）
+    return @bitCast(@as(u64, @intFromFloat(z)));
+}
+
 // ---- テスト ----
 
 const testing = std.testing;
@@ -1244,6 +1277,182 @@ test "divide by zero traps" {
     var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &.{ 0x41, 0x01, 0x41, 0x00, 0x6D, 0x0B });
     defer fx.deinit();
     try testing.expectError(error.IntegerDivideByZero, fx.interp.invoke(0, &.{}));
+}
+
+// trunc_sat の end-to-end テスト用: f64/f32 定数 + 0xFC subopcode + end をリトルエンディアンで組む。
+fn f64Code(comptime v: f64, comptime subop: u8) [12]u8 {
+    const u: u64 = @bitCast(v);
+    return .{
+        0x44,
+        @truncate(u),
+        @truncate(u >> 8),
+        @truncate(u >> 16),
+        @truncate(u >> 24),
+        @truncate(u >> 32),
+        @truncate(u >> 40),
+        @truncate(u >> 48),
+        @truncate(u >> 56),
+        0xFC,
+        subop,
+        0x0B,
+    };
+}
+fn f32Code(comptime v: f32, comptime subop: u8) [8]u8 {
+    const u: u32 = @bitCast(v);
+    return .{
+        0x43,
+        @truncate(u),
+        @truncate(u >> 8),
+        @truncate(u >> 16),
+        @truncate(u >> 24),
+        0xFC,
+        subop,
+        0x0B,
+    };
+}
+
+test "i32.trunc_sat_f64_s saturates" {
+    // 通常値: trunc して 3
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(3.7, 0x02));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = 3 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // NaN -> 0（トラップしない）
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(std.math.nan(f64), 0x02));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = 0 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // 上限超 -> max i32
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(1e300, 0x02));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = std.math.maxInt(i32) }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // 下限超 -> min i32
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(-1e300, 0x02));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = std.math.minInt(i32) }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+}
+
+test "i32.trunc_sat_f64_u saturates" {
+    // 通常値
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(3.7, 0x03));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = 3 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // NaN -> 0（トラップしない）
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(std.math.nan(f64), 0x03));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = 0 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // 負 -> 0（-1.0 ちょうど）
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(-1.0, 0x03));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = 0 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // 負 -> 0（(-1.0, 0) 区間の -0.5 はゼロ方向丸めで 0）
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(-0.5, 0x03));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = 0 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // 上限超 -> max u32（ビット列 0xFFFFFFFF = i32 -1）
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f64Code(1e300, 0x03));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = -1 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+}
+
+test "i64.trunc_sat_f64_s and u saturate" {
+    // 通常値
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &f64Code(3.7, 0x06));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i64 = 3 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // s: NaN -> 0
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &f64Code(std.math.nan(f64), 0x06));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i64 = 0 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // s: 下限超 -> min i64
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &f64Code(-1e300, 0x06));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i64 = std.math.minInt(i64) }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // u: NaN -> 0
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &f64Code(std.math.nan(f64), 0x07));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i64 = 0 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // u: 上限超 -> max u64（ビット列 0xFFFFFFFFFFFFFFFF = i64 -1）
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &f64Code(1e300, 0x07));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i64 = -1 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+}
+
+test "trunc_sat f32 variants" {
+    // i32.trunc_sat_f32_s: f32 固有の境界（< 2^31 の最大 f32）
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f32Code(2147483520.0, 0x00));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = 2147483520 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // i32.trunc_sat_f32_s: 負値（s/u の入れ違いを検出）
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f32Code(-3.7, 0x00));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = -3 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // i32.trunc_sat_f32_s: 飽和（f32 の 2^31 ちょうどは表現可能）-> max i32
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f32Code(2147483648.0, 0x00));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = std.math.maxInt(i32) }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // i32.trunc_sat_f32_u: 負 -> 0
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f32Code(-1.0, 0x01));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = 0 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // i32.trunc_sat_f32_u: 飽和（f32 の 2^32 ちょうど）-> max u32（= -1）
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &f32Code(4294967296.0, 0x01));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i32 = -1 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // i64.trunc_sat_f32_s: 通常値
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &f32Code(3.7, 0x04));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i64 = 3 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // i64.trunc_sat_f32_s: 負値（s/u の入れ違いを検出）
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &f32Code(-3.7, 0x04));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i64 = -3 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
+    // i64.trunc_sat_f32_u: 負 -> 0
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &f32Code(-1.0, 0x05));
+        defer fx.deinit();
+        try testing.expectEqual(Value{ .i64 = 0 }, (try fx.interp.invoke(0, &.{}))[0]);
+    }
 }
 
 // ---- call のテスト（複数関数のモジュールを構築）----

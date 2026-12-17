@@ -269,6 +269,14 @@ pub const Instruction = union(enum) {
     i64_extend8_s,
     i64_extend16_s,
     i64_extend32_s,
+    i32_trunc_sat_f32_s,
+    i32_trunc_sat_f32_u,
+    i32_trunc_sat_f64_s,
+    i32_trunc_sat_f64_u,
+    i64_trunc_sat_f32_s,
+    i64_trunc_sat_f32_u,
+    i64_trunc_sat_f64_s,
+    i64_trunc_sat_f64_u,
 };
 
 /// 命令列（生バイト）をデコードし、命令リストを返す。
@@ -574,6 +582,14 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0xFC => blk: {
             const sub = try r.readUleb32();
             break :blk switch (sub) {
+                0x00 => .i32_trunc_sat_f32_s,
+                0x01 => .i32_trunc_sat_f32_u,
+                0x02 => .i32_trunc_sat_f64_s,
+                0x03 => .i32_trunc_sat_f64_u,
+                0x04 => .i64_trunc_sat_f32_s,
+                0x05 => .i64_trunc_sat_f32_u,
+                0x06 => .i64_trunc_sat_f64_s,
+                0x07 => .i64_trunc_sat_f64_u,
                 0x0A => c: { // memory.copy (dst memidx, src memidx)
                     _ = try r.readUleb32();
                     _ = try r.readUleb32();
@@ -663,6 +679,34 @@ test "decode bulk memory ops" {
     try testing.expectEqual(@as(usize, 3), insns.len);
     try testing.expect(insns[0] == .memory_copy);
     try testing.expect(insns[1] == .memory_fill);
+}
+
+test "decode trunc_sat opcodes" {
+    // 0xFC 0x00..0x07 を 8 命令へ正しく対応づける。
+    const subops = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 };
+    const expected = [_]Instruction{
+        .i32_trunc_sat_f32_s,
+        .i32_trunc_sat_f32_u,
+        .i32_trunc_sat_f64_s,
+        .i32_trunc_sat_f64_u,
+        .i64_trunc_sat_f32_s,
+        .i64_trunc_sat_f32_u,
+        .i64_trunc_sat_f64_s,
+        .i64_trunc_sat_f64_u,
+    };
+    for (subops, expected) |sub, want| {
+        const code = [_]u8{ 0xFC, sub, 0x0B };
+        var d = try decodeWith(&code);
+        defer d.deinit();
+        try testing.expectEqual(@as(usize, 2), d.instructions.len);
+        try testing.expectEqual(want, d.instructions[0]);
+    }
+}
+
+test "decode rejects unknown 0xFC subopcode" {
+    // 0xFC 0x08（memory.init）は本 plan 対象外で依然 UnsupportedOpcode。
+    const code = [_]u8{ 0xFC, 0x08, 0x00, 0x00, 0x0B };
+    try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
 }
 
 test "decode bulk memory memidx is uleb not byte" {
