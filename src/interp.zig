@@ -51,6 +51,8 @@ pub const Error = error{
     UndefinedElement,
     /// call_indirect の実関数型が期待型と一致しない。
     IndirectCallTypeMismatch,
+    /// SIMD の extract/replace の lane インデックスがレーン数を超えている。
+    InvalidLaneIndex,
     /// ホスト関数インデックスがレジストリの範囲を超えている。
     InvalidHostFuncIndex,
     /// ホスト関数がプロセス終了を要求した（WASI の proc_exit 等）。
@@ -821,6 +823,7 @@ pub const Interpreter = struct {
                 .i64_trunc_sat_f32_u => try self.push(.{ .i64 = truncSatI64U(@floatCast(self.popF32())) }),
                 .i64_trunc_sat_f64_s => try self.push(.{ .i64 = truncSatI64S(self.popF64()) }),
                 .i64_trunc_sat_f64_u => try self.push(.{ .i64 = truncSatI64U(self.popF64()) }),
+                .simd => |s| try self.execSimd(s),
             }
         }
     }
@@ -1011,6 +1014,162 @@ pub const Interpreter = struct {
     }
     fn popF64(self: *Interpreter) f64 {
         return self.stack.pop().?.f64;
+    }
+    fn popV128(self: *Interpreter) [16]u8 {
+        return self.stack.pop().?.v128;
+    }
+
+    // ---- SIMD 実行 ----
+
+    /// 表引きで shape に応じた SIMD 命令を実行する。
+    fn execSimd(self: *Interpreter, s: instr.SimdInstr) Error!void {
+        const def = instr.simdDef(s.op) orelse return error.UnsupportedOpcode;
+        switch (def.shape) {
+            .const16 => try self.push(.{ .v128 = s.imm.const16 }),
+            .splat => try self.simdSplat(def.lane),
+            .extract => try self.simdExtract(def.lane, def.sign, s.imm.lane),
+            .replace => try self.simdReplace(def.lane, s.imm.lane),
+            .shuffle => try self.simdShuffle(s.imm.shuffle),
+            .swizzle => try self.simdSwizzle(),
+        }
+    }
+
+    fn simdSplat(self: *Interpreter, lane: instr.SimdLane) Error!void {
+        switch (lane) {
+            .i8x16 => {
+                const x: i8 = @truncate(self.popI32());
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(16, i8), @splat(x))) });
+            },
+            .i16x8 => {
+                const x: i16 = @truncate(self.popI32());
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(8, i16), @splat(x))) });
+            },
+            .i32x4 => {
+                const x = self.popI32();
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(4, i32), @splat(x))) });
+            },
+            .i64x2 => {
+                const x = self.popI64();
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(2, i64), @splat(x))) });
+            },
+            .f32x4 => {
+                const x = self.popF32();
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(4, f32), @splat(x))) });
+            },
+            .f64x2 => {
+                const x = self.popF64();
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(2, f64), @splat(x))) });
+            },
+        }
+    }
+
+    fn simdExtract(self: *Interpreter, lane: instr.SimdLane, sign: instr.SimdSign, idx: u8) Error!void {
+        const v = self.popV128();
+        switch (lane) {
+            .i8x16 => {
+                if (idx >= 16) return error.InvalidLaneIndex;
+                const arr: [16]i8 = @bitCast(v);
+                const x = arr[idx];
+                const wide: i32 = if (sign == .unsigned) @as(u8, @bitCast(x)) else x;
+                try self.push(.{ .i32 = wide });
+            },
+            .i16x8 => {
+                if (idx >= 8) return error.InvalidLaneIndex;
+                const arr: [8]i16 = @bitCast(v);
+                const x = arr[idx];
+                const wide: i32 = if (sign == .unsigned) @as(u16, @bitCast(x)) else x;
+                try self.push(.{ .i32 = wide });
+            },
+            .i32x4 => {
+                if (idx >= 4) return error.InvalidLaneIndex;
+                const arr: [4]i32 = @bitCast(v);
+                try self.push(.{ .i32 = arr[idx] });
+            },
+            .i64x2 => {
+                if (idx >= 2) return error.InvalidLaneIndex;
+                const arr: [2]i64 = @bitCast(v);
+                try self.push(.{ .i64 = arr[idx] });
+            },
+            .f32x4 => {
+                if (idx >= 4) return error.InvalidLaneIndex;
+                const arr: [4]f32 = @bitCast(v);
+                try self.push(.{ .f32 = arr[idx] });
+            },
+            .f64x2 => {
+                if (idx >= 2) return error.InvalidLaneIndex;
+                const arr: [2]f64 = @bitCast(v);
+                try self.push(.{ .f64 = arr[idx] });
+            },
+        }
+    }
+
+    fn simdReplace(self: *Interpreter, lane: instr.SimdLane, idx: u8) Error!void {
+        switch (lane) {
+            .i8x16 => {
+                if (idx >= 16) return error.InvalidLaneIndex;
+                const x: i8 = @truncate(self.popI32());
+                var arr: [16]i8 = @bitCast(self.popV128());
+                arr[idx] = x;
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            .i16x8 => {
+                if (idx >= 8) return error.InvalidLaneIndex;
+                const x: i16 = @truncate(self.popI32());
+                var arr: [8]i16 = @bitCast(self.popV128());
+                arr[idx] = x;
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            .i32x4 => {
+                if (idx >= 4) return error.InvalidLaneIndex;
+                const x = self.popI32();
+                var arr: [4]i32 = @bitCast(self.popV128());
+                arr[idx] = x;
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            .i64x2 => {
+                if (idx >= 2) return error.InvalidLaneIndex;
+                const x = self.popI64();
+                var arr: [2]i64 = @bitCast(self.popV128());
+                arr[idx] = x;
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            .f32x4 => {
+                if (idx >= 4) return error.InvalidLaneIndex;
+                const x = self.popF32();
+                var arr: [4]f32 = @bitCast(self.popV128());
+                arr[idx] = x;
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            .f64x2 => {
+                if (idx >= 2) return error.InvalidLaneIndex;
+                const x = self.popF64();
+                var arr: [2]f64 = @bitCast(self.popV128());
+                arr[idx] = x;
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+        }
+    }
+
+    fn simdShuffle(self: *Interpreter, mask: [16]u8) Error!void {
+        const b = self.popV128();
+        const a = self.popV128();
+        var out: [16]u8 = undefined;
+        for (mask, 0..) |m, i| {
+            // 上位ビットはレーンインデックスの上位 4 ビット（a=0, b=1）。
+            const src: [16]u8 = if (m & 0x10 != 0) b else a;
+            out[i] = src[m & 0x0F];
+        }
+        try self.push(.{ .v128 = out });
+    }
+
+    fn simdSwizzle(self: *Interpreter) Error!void {
+        const idxs = self.popV128();
+        const a = self.popV128();
+        var out: [16]u8 = undefined;
+        for (idxs, 0..) |idx, i| {
+            out[i] = if (idx < 16) a[idx] else 0;
+        }
+        try self.push(.{ .v128 = out });
     }
 
     const Cmp = enum { lt, gt, lte, gte };
@@ -2654,6 +2813,190 @@ fn setupModule(bytes: []const u8) !EndToEnd {
 
     const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
     return .{ .arena = arena, .store = st, .interp = interp, .inst = inst };
+}
+
+/// 符号なし LEB128（varuint32）をリストへ追記する。
+fn appendUleb32(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
+    var x = v;
+    while (true) {
+        const b: u8 = @truncate(x & 0x7F);
+        x >>= 7;
+        if (x != 0) {
+            try list.append(a, b | 0x80);
+        } else {
+            try list.append(a, b);
+            break;
+        }
+    }
+}
+
+/// 「() -> result_type（単一値）」の 1 関数だけを持つモジュールを組み立てる。
+/// body は locals_count と end を含まない命令列。
+fn oneFuncModule(a: std.mem.Allocator, result_type: u8, body: []const u8) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(a);
+    try list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+    try list.appendSlice(a, &.{ 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, result_type });
+    try list.appendSlice(a, &.{ 0x03, 0x02, 0x01, 0x00 });
+    const body_size = 1 + body.len + 1; // locals_count + 命令列 + end
+    try list.append(a, 0x0A);
+    try appendUleb32(&list, a, @intCast(1 + 1 + body_size)); // セクション長 = count + body_size + body
+    try list.append(a, 0x01); // count
+    try appendUleb32(&list, a, @intCast(body_size));
+    try list.append(a, 0x00); // locals_count
+    try list.appendSlice(a, body);
+    try list.append(a, 0x0B); // end
+    return list.toOwnedSlice(a);
+}
+
+test "v128.const pushes raw bits" {
+    const body = [_]u8{ 0xFD, 0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &r[0].v128);
+}
+
+test "i8x16.splat broadcasts a byte" {
+    const body = [_]u8{ 0x41, 0x05, 0xFD, 0x0F }; // i32.const 5; i8x16.splat
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{5} ** 16, &r[0].v128);
+}
+
+test "i8x16.extract_lane_s sign-extends" {
+    const body = [_]u8{
+        0xFD, 0x0C, // v128.const
+        0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, // レーン 0..7
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // レーン 8..15
+        0xFD, 0x15, 0x02, // i8x16.extract_lane_s 2
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7F, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
+}
+
+test "i8x16.extract_lane_u zero-extends" {
+    const body = [_]u8{
+        0xFD, 0x0C, // v128.const
+        0x00, 0x00,
+        0xFF, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0xFD, 0x16, 0x02, // i8x16.extract_lane_u 2
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7F, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 255 }, r[0]);
+}
+
+test "i8x16.replace_lane writes one lane" {
+    const body = [_]u8{ 0xFD, 0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x41, 0x2A, 0xFD, 0x17, 0x03 };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0, 1, 2, 42, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i16x8.splat broadcasts little-endian lanes" {
+    const body = [_]u8{ 0x41, 0xB4, 0x24, 0xFD, 0x10 }; // i32.const 0x1234; i16x8.splat
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x34, 0x12 } ** 8, &r[0].v128);
+}
+
+test "i32x4.extract_lane reads little-endian lane" {
+    const body = [_]u8{
+        0xFD, 0x0C, // v128.const
+        0x00, 0x00, 0x00, 0x00, // レーン 0 = 0
+        0x12, 0x34, 0x56, 0x78, // レーン 1 = 0x78563412
+        0x00, 0x00, 0x00, 0x00, // レーン 2 = 0
+        0x00, 0x00, 0x00, 0x00, // レーン 3 = 0
+        0xFD, 0x1B, 0x01, // i32x4.extract_lane 1
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7F, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 0x78563412 }, r[0]);
+}
+
+test "i64x2.extract_lane reads 8-byte lane" {
+    const body = [_]u8{
+        0xFD, 0x0C, // v128.const
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // レーン 0 = 0
+        0xEF, 0xCD, 0xAB, 0x90, 0x78, 0x56, 0x34, 0x12, // レーン 1 = 0x1234567890ABCDEF
+        0xFD, 0x1D, 0x01, // i64x2.extract_lane 1
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7E, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i64 = 0x1234567890ABCDEF }, r[0]);
+}
+
+test "i8x16.shuffle selects lanes across two vectors" {
+    // a = 0..15, b = 100..115。mask は [0, 16, 1, 17, ...] で a/b を交互に選ぶ。
+    const body = [_]u8{
+        0xFD, 0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, // a
+        0xFD, 0x0C, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, // b
+        0xFD, 0x0D, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23, // mask
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0, 100, 1, 101, 2, 102, 3, 103, 4, 104, 5, 105, 6, 106, 7, 107 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i8x16.swizzle zeroes out-of-range lanes" {
+    // a = 0..15, idxs = [0, 1, 200, 3, ...]（200 >= 16 は 0 になる）。
+    const body = [_]u8{
+        0xFD, 0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, // a
+        0xFD, 0x0C, 0, 1, 200, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, // idxs
+        0xFD, 0x0E, // i8x16.swizzle
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0, 1, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "extract_lane with out-of-range index traps" {
+    const body = [_]u8{ 0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFD, 0x15, 0x10 };
+    const bytes = try oneFuncModule(testing.allocator, 0x7F, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.InvalidLaneIndex, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
 }
 
 test "memory.init copies passive data segment" {

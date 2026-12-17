@@ -77,6 +77,88 @@ pub const TableCopy = struct {
     src: u32,
 };
 
+// ---- SIMD（表駆動）----
+
+/// SIMD 命令の即値レイアウト。decode はこれに従い即値を読む。
+pub const SimdImm = enum { none, lane, shuffle, memarg, const16 };
+
+/// SIMD レーン型。レーン演算の対象型とレーン数を表す。
+pub const SimdLane = enum { i8x16, i16x8, i32x4, i64x2, f32x4, f64x2 };
+
+/// SIMD 実行形状。実行 dispatch の分岐軸。
+pub const SimdShape = enum { const16, splat, extract, replace, shuffle, swizzle };
+
+/// extract レーンの符号拡張（signed / unsigned）。extract 以外は none。
+pub const SimdSign = enum { signed, unsigned, none };
+
+/// SIMD 命令 1 個分のメタデータ。decode と実行が同じ表を共有する。
+pub const SimdDef = struct {
+    op: u32,
+    imm: SimdImm,
+    shape: SimdShape,
+    lane: SimdLane,
+    sign: SimdSign = .none,
+};
+
+/// SIMD 命令の即値ペイロード。def.imm に応じた変種を保持する。
+pub const SimdImmPayload = union(SimdImm) {
+    none: void,
+    lane: u8,
+    shuffle: [16]u8,
+    memarg: MemArg,
+    const16: [16]u8,
+};
+
+/// デコード済みの SIMD 命令。op は 0xFD のサブオペコード。
+pub const SimdInstr = struct {
+    op: u32,
+    imm: SimdImmPayload,
+};
+
+/// SIMD 命令インベントリ。これが命令表の真実源。op 昇順でなくてもよいが、
+/// 現状は実装済みサブセット（const / splat / extract / replace / shuffle / swizzle）。
+pub const simd_table = [_]SimdDef{
+    .{ .op = 0x0C, .imm = .const16, .shape = .const16, .lane = .i8x16 }, // v128.const
+    .{ .op = 0x0D, .imm = .shuffle, .shape = .shuffle, .lane = .i8x16 }, // i8x16.shuffle
+    .{ .op = 0x0E, .imm = .none, .shape = .swizzle, .lane = .i8x16 }, // i8x16.swizzle
+    .{ .op = 0x0F, .imm = .none, .shape = .splat, .lane = .i8x16 }, // i8x16.splat
+    .{ .op = 0x10, .imm = .none, .shape = .splat, .lane = .i16x8 }, // i16x8.splat
+    .{ .op = 0x11, .imm = .none, .shape = .splat, .lane = .i32x4 }, // i32x4.splat
+    .{ .op = 0x12, .imm = .none, .shape = .splat, .lane = .i64x2 }, // i64x2.splat
+    .{ .op = 0x13, .imm = .none, .shape = .splat, .lane = .f32x4 }, // f32x4.splat
+    .{ .op = 0x14, .imm = .none, .shape = .splat, .lane = .f64x2 }, // f64x2.splat
+    .{ .op = 0x15, .imm = .lane, .shape = .extract, .lane = .i8x16, .sign = .signed }, // i8x16.extract_lane_s
+    .{ .op = 0x16, .imm = .lane, .shape = .extract, .lane = .i8x16, .sign = .unsigned }, // i8x16.extract_lane_u
+    .{ .op = 0x17, .imm = .lane, .shape = .replace, .lane = .i8x16 }, // i8x16.replace_lane
+    .{ .op = 0x18, .imm = .lane, .shape = .extract, .lane = .i16x8, .sign = .signed }, // i16x8.extract_lane_s
+    .{ .op = 0x19, .imm = .lane, .shape = .extract, .lane = .i16x8, .sign = .unsigned }, // i16x8.extract_lane_u
+    .{ .op = 0x1A, .imm = .lane, .shape = .replace, .lane = .i16x8 }, // i16x8.replace_lane
+    .{ .op = 0x1B, .imm = .lane, .shape = .extract, .lane = .i32x4 }, // i32x4.extract_lane
+    .{ .op = 0x1C, .imm = .lane, .shape = .replace, .lane = .i32x4 }, // i32x4.replace_lane
+    .{ .op = 0x1D, .imm = .lane, .shape = .extract, .lane = .i64x2 }, // i64x2.extract_lane
+    .{ .op = 0x1E, .imm = .lane, .shape = .replace, .lane = .i64x2 }, // i64x2.replace_lane
+    .{ .op = 0x1F, .imm = .lane, .shape = .extract, .lane = .f32x4 }, // f32x4.extract_lane
+    .{ .op = 0x20, .imm = .lane, .shape = .replace, .lane = .f32x4 }, // f32x4.replace_lane
+    .{ .op = 0x21, .imm = .lane, .shape = .extract, .lane = .f64x2 }, // f64x2.extract_lane
+    .{ .op = 0x22, .imm = .lane, .shape = .replace, .lane = .f64x2 }, // f64x2.replace_lane
+};
+
+/// サブオペコードから表エントリを引く（comptime で [256]?usize の索引表を展開）。
+/// 未定義サブオペコードは null。
+pub fn simdDef(op: u32) ?*const SimdDef {
+    const lookup = comptime blk: {
+        var idx: [256]?usize = [_]?usize{null} ** 256;
+        for (simd_table, 0..) |d, i| {
+            if (idx[d.op] != null) @compileError("duplicate SIMD subopcode in simd_table");
+            idx[d.op] = i;
+        }
+        break :blk idx;
+    };
+    if (op >= lookup.len) return null;
+    const i = lookup[op] orelse return null;
+    return &simd_table[i];
+}
+
 /// デコード済みの 1 命令。
 ///
 /// block / loop / if は対応する end / else のリストインデックスを保持する
@@ -316,6 +398,9 @@ pub const Instruction = union(enum) {
     i64_trunc_sat_f32_u,
     i64_trunc_sat_f64_s,
     i64_trunc_sat_f64_u,
+
+    // SIMD
+    simd: SimdInstr,
 };
 
 /// 命令列（生バイト）をデコードし、命令リストを返す。
@@ -679,6 +764,28 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
             };
         },
 
+        // SIMD (0xFD プリフィックス)
+        0xFD => blk: {
+            const sub = try r.readUleb32();
+            const def = simdDef(sub) orelse return error.UnsupportedOpcode;
+            const payload: SimdImmPayload = switch (def.imm) {
+                .none => .{ .none = {} },
+                .lane => .{ .lane = try r.readByte() },
+                .shuffle => shuffle_blk: {
+                    var s: [16]u8 = undefined;
+                    @memcpy(&s, try r.readBytes(16));
+                    break :shuffle_blk .{ .shuffle = s };
+                },
+                .memarg => .{ .memarg = try readMemArg(r) },
+                .const16 => const16_blk: {
+                    var c: [16]u8 = undefined;
+                    @memcpy(&c, try r.readBytes(16));
+                    break :const16_blk .{ .const16 = c };
+                },
+            };
+            break :blk .{ .simd = .{ .op = sub, .imm = payload } };
+        },
+
         else => error.UnsupportedOpcode,
     };
 }
@@ -850,6 +957,53 @@ test "decode trunc_sat opcodes" {
 test "decode rejects unknown 0xFC subopcode" {
     // 0xFC 0x12 は未定義。UnsupportedOpcode。
     const code = [_]u8{ 0xFC, 0x12, 0x00, 0x0B };
+    try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
+}
+
+test "decode v128.const" {
+    const code = [_]u8{ 0xFD, 0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const s = d.instructions[0].simd;
+    try testing.expectEqual(@as(u32, 0x0C), s.op);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &s.imm.const16);
+}
+
+test "decode i8x16.splat has no immediate" {
+    const code = [_]u8{ 0xFD, 0x0F, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const s = d.instructions[0].simd;
+    try testing.expectEqual(@as(u32, 0x0F), s.op);
+    try testing.expect(s.imm == .none);
+}
+
+test "decode i8x16.extract_lane_s reads lane index" {
+    const code = [_]u8{ 0xFD, 0x15, 0x05, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const s = d.instructions[0].simd;
+    try testing.expectEqual(@as(u32, 0x15), s.op);
+    try testing.expectEqual(@as(u8, 5), s.imm.lane);
+}
+
+test "decode i8x16.shuffle reads 16-byte mask" {
+    const mask = [_]u8{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+    var code: [19]u8 = undefined;
+    code[0] = 0xFD;
+    code[1] = 0x0D;
+    @memcpy(code[2..18], &mask);
+    code[18] = 0x0B;
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const s = d.instructions[0].simd;
+    try testing.expectEqual(@as(u32, 0x0D), s.op);
+    try testing.expectEqualSlices(u8, &mask, &s.imm.shuffle);
+}
+
+test "decode rejects unimplemented 0xFD subopcode" {
+    // 0xFD 0x23（i8x16.eq）は有効な SIMD 命令だが、まだ表にない。UnsupportedOpcode。
+    const code = [_]u8{ 0xFD, 0x23, 0x0B };
     try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
 }
 
