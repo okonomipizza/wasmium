@@ -25,7 +25,8 @@ pub const magic: []const u8 = "wsmp";
 ///   - v1: 初期版（MVP のみ）。
 ///   - v2: reference types 対応（ValType / Value / Table に funcref/externref、
 ///         Elem に式形式、TableType に要素型を追加）。
-pub const format_version: u32 = 4;
+///   - v5: memory64/table64 対応（Limits に addr_type を追加）。
+pub const format_version: u32 = 5;
 
 /// ヘッダの TLV セクション種別。
 const SECTION_ENGINE_VERSION: u8 = 1;
@@ -61,6 +62,7 @@ pub const DeserializeError = error{
     InvalidValType,
     InvalidCodeTag,
     InvalidBool,
+    InvalidAddrType,
     InvalidImportTag,
     InvalidExportTag,
     InvalidExternTag,
@@ -237,6 +239,7 @@ fn writeFuncType(w: *Writer, ft: module.FuncType) std.mem.Allocator.Error!void {
 }
 
 fn writeLimits(w: *Writer, l: module.Limits) std.mem.Allocator.Error!void {
+    try w.byte(@intFromEnum(l.addr_type));
     try w.int(u64, l.min);
     if (l.max) |mx| {
         try w.byte(1);
@@ -362,6 +365,14 @@ const Reader = struct {
     }
 };
 
+fn decodeAddrType(b: u8) DeserializeError!module.AddrType {
+    return switch (b) {
+        @intFromEnum(module.AddrType.i32) => .i32,
+        @intFromEnum(module.AddrType.i64) => .i64,
+        else => error.InvalidAddrType,
+    };
+}
+
 fn decodeValType(b: u8) DeserializeError!ValType {
     // ValType は enum(u8) で i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5, v128=6。
     return switch (b) {
@@ -461,9 +472,10 @@ fn readFuncType(r: *Reader) DeserializeError!module.FuncType {
 }
 
 fn readLimits(r: *Reader) DeserializeError!module.Limits {
+    const addr_type = try decodeAddrType(try r.byte());
     const min = try r.int(u64);
     const max = if (try r.boolean()) try r.int(u64) else null;
-    return .{ .min = min, .max = max };
+    return .{ .min = min, .max = max, .addr_type = addr_type };
 }
 
 fn readMem(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
@@ -1313,6 +1325,30 @@ test "roundtrip store preserves all fields" {
     try testing.expectEqualSlices(?store.FuncAddr, s.tables.items[0].elements.funcs, d.tables.items[0].elements.funcs);
 }
 
+test "roundtrip preserves memory64/table64 addr_type" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const m = try s.allocateMem(.{ .limits = .{ .min = 1, .max = 2, .addr_type = .i64 } });
+    s.mem(m).data[0] = 0xAA;
+
+    const t = try s.allocateTable(.{ .elem_type = .funcref, .limits = .{ .min = 2, .max = null, .addr_type = .i64 } });
+    s.table(t).elements.funcs[1] = 0;
+
+    const bytes = try serializeStore(testing.allocator, &s);
+    defer testing.allocator.free(bytes);
+
+    var d = try deserializeStore(testing.allocator, bytes);
+    defer d.deinit();
+
+    try testing.expectEqual(s.mems.items.len, d.mems.items.len);
+    try testing.expectEqual(module.AddrType.i64, d.mems.items[0].type.limits.addr_type);
+    try testing.expectEqualSlices(u8, s.mems.items[0].data, d.mems.items[0].data);
+
+    try testing.expectEqual(s.tables.items.len, d.tables.items.len);
+    try testing.expectEqual(module.AddrType.i64, d.tables.items[0].type.limits.addr_type);
+}
+
 test "roundtrip preserves float bits (NaN payload and -0)" {
     var s = Store.init(testing.allocator);
     defer s.deinit();
@@ -1471,8 +1507,8 @@ test "readStoreBody rejects mid-payload truncation" {
 }
 
 test "readLimits rejects invalid bool" {
-    // min = 0（8 バイト）+ 不正な max 存在フラグ（2）。
-    var r = Reader{ .bytes = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 2 } };
+    // addr_type = 0（i32）+ min = 0（8 バイト）+ 不正な max 存在フラグ（2）。
+    var r = Reader{ .bytes = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 } };
     try testing.expectError(error.InvalidBool, readLimits(&r));
 }
 

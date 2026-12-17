@@ -24,9 +24,12 @@ pub const BlockType = union(enum) {
 };
 
 /// メモリ load/store の即値（アラインメント + オフセット）。
+/// `offset` は u64。memory32 の LEB 値と memory64 の LEB 値は同じ
+/// バイト列で符号化されるため、常に u64 で読む（値が u32 に収まらない
+/// ケースは memory64 専用）。
 pub const MemArg = struct {
     alignment: u32,
-    offset: u32,
+    offset: u64,
 };
 
 /// br_table のラベル列 + デフォルトラベル。
@@ -814,7 +817,7 @@ fn readBlockType(r: *Reader) Error!BlockType {
 }
 
 fn readMemArg(r: *Reader) Error!MemArg {
-    return .{ .alignment = try r.readUleb32(), .offset = try r.readUleb32() };
+    return .{ .alignment = try r.readUleb32(), .offset = try r.readUleb64() };
 }
 
 fn readF32(r: *Reader) Error!f32 {
@@ -1234,7 +1237,7 @@ test "decode memory load with memarg" {
     const insns = d.instructions;
     try testing.expectEqual(@as(usize, 2), insns.len);
     try testing.expectEqual(@as(u32, 2), insns[0].i32_load.alignment);
-    try testing.expectEqual(@as(u32, 8), insns[0].i32_load.offset);
+    try testing.expectEqual(@as(u64, 8), insns[0].i32_load.offset);
 }
 
 test "decode bulk memory ops" {
@@ -1351,7 +1354,7 @@ test "decode v128.load reads memarg" {
     const s = d.instructions[0].simd;
     try testing.expectEqual(@as(u32, 0x00), s.op);
     try testing.expectEqual(@as(u32, 4), s.imm.memarg.alignment);
-    try testing.expectEqual(@as(u32, 8), s.imm.memarg.offset);
+    try testing.expectEqual(@as(u64, 8), s.imm.memarg.offset);
 }
 
 test "decode v128.load8_lane reads memarg and lane" {

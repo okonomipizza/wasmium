@@ -177,7 +177,8 @@ pub const Store = struct {
     /// メモリインスタンスを追加する。最小ページ数ぶんの
     /// ゼロ初期化されたデータを確保する。
     pub fn allocateMem(self: *Store, mem_type: MemType) std.mem.Allocator.Error!MemAddr {
-        const min_bytes: usize = @intCast(mem_type.limits.min * PAGE_SIZE);
+        const min_bytes_u64 = std.math.mul(u64, mem_type.limits.min, PAGE_SIZE) catch return error.OutOfMemory;
+        const min_bytes: usize = @intCast(min_bytes_u64);
         const mem_data = try self.alloc.alloc(u8, min_bytes);
         @memset(mem_data, 0);
         try self.mems.append(self.alloc, .{ .type = mem_type, .data = mem_data });
@@ -282,11 +283,12 @@ pub const Store = struct {
     pub fn growMem(self: *Store, addr: MemAddr, delta_pages: u64) std.mem.Allocator.Error!?u64 {
         const mi = &self.mems.items[addr];
         const old_pages: u64 = mi.data.len / PAGE_SIZE;
-        const new_pages = old_pages + delta_pages;
+        const new_pages = std.math.add(u64, old_pages, delta_pages) catch return null;
         if (mi.type.limits.max) |max| {
             if (new_pages > max) return null;
         }
-        const new_data = try self.alloc.realloc(mi.data, new_pages * PAGE_SIZE);
+        const new_byte_len = std.math.mul(u64, new_pages, PAGE_SIZE) catch return null;
+        const new_data = try self.alloc.realloc(mi.data, new_byte_len);
         @memset(new_data[old_pages * PAGE_SIZE ..], 0);
         mi.data = new_data;
         return old_pages;

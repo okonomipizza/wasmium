@@ -3,11 +3,17 @@ const value = @import("value.zig");
 
 pub const ValType = value.ValType;
 
+/// メモリ・テーブルのアドレス（インデックス）型。
+/// memory32/table32 は `.i32`、memory64/table64 は `.i64`。
+pub const AddrType = enum { i32, i64 };
+
 /// テーブル・メモリのサイズ制限。
 /// `max` が null の場合は上限なし。
+/// `addr_type` はアドレス空間のビット幅（既定は 32 ビット）。
 pub const Limits = struct {
     min: u64,
     max: ?u64,
+    addr_type: AddrType = .i32,
 };
 
 /// 関数型（引数と戻り値の値型の列）。

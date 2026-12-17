@@ -31,16 +31,16 @@ pub const Error = error{
     NoTable,
     /// 要素セグメントがテーブルの範囲を超える。
     ElemOutOfBounds,
-    /// 要素セグメントのオフセット式が i32 以外を返した。
-    ElemOffsetNotI32,
+    /// 要素セグメントのオフセット式が適用先テーブルのアドレス型と一致しない。
+    ElemOffsetTypeMismatch,
     /// 要素セグメントの要素型が適用先テーブルの要素型と一致しない。
     ElemTypeMismatch,
     /// データセグメントの適用先となるメモリ 0 が存在しない。
     NoMemory,
     /// データセグメントがメモリの範囲を超える。
     DataOutOfBounds,
-    /// データセグメントのオフセット式が i32 以外を返した。
-    DataOffsetNotI32,
+    /// データセグメントのオフセット式が適用先メモリのアドレス型と一致しない。
+    DataOffsetTypeMismatch,
 } || std.mem.Allocator.Error || reader.Error;
 
 /// 解決済みの外部値（インポート解決結果・エクスポートの指し先）。
@@ -228,11 +228,17 @@ pub fn instantiate(
         if (tables.len == 0) return error.NoTable;
         if (elem.table_idx >= tables.len) return error.InvalidTableIndex;
         const offset_val = try evalConstExpr(st, funcs, globals, globals.len, elem.offset);
-        const offset: u32 = switch (offset_val) {
-            .i32 => |x| if (x < 0) return error.ElemOutOfBounds else @intCast(x),
-            else => return error.ElemOffsetNotI32,
-        };
         const table = st.table(tables[elem.table_idx]);
+        const offset: u64 = switch (table.type.limits.addr_type) {
+            .i32 => switch (offset_val) {
+                .i32 => |x| if (x < 0) return error.ElemOutOfBounds else @as(u64, @as(u32, @bitCast(x))),
+                else => return error.ElemOffsetTypeMismatch,
+            },
+            .i64 => switch (offset_val) {
+                .i64 => |x| if (x < 0) return error.ElemOutOfBounds else @bitCast(x),
+                else => return error.ElemOffsetTypeMismatch,
+            },
+        };
         const base: usize = @intCast(offset);
         switch (elem.init) {
             .funcs => |fidxs| {
@@ -284,11 +290,17 @@ pub fn instantiate(
         if (seg.mode != .active) continue;
         if (seg.mem_idx >= mems.len) return error.NoMemory;
         const offset_val = try evalConstExpr(st, funcs, globals, globals.len, seg.offset);
-        const offset: u32 = switch (offset_val) {
-            .i32 => |x| if (x < 0) return error.DataOutOfBounds else @intCast(x),
-            else => return error.DataOffsetNotI32,
-        };
         const mem = st.mem(mems[seg.mem_idx]);
+        const offset: u64 = switch (mem.type.limits.addr_type) {
+            .i32 => switch (offset_val) {
+                .i32 => |x| if (x < 0) return error.DataOutOfBounds else @as(u64, @as(u32, @bitCast(x))),
+                else => return error.DataOffsetTypeMismatch,
+            },
+            .i64 => switch (offset_val) {
+                .i64 => |x| if (x < 0) return error.DataOutOfBounds else @bitCast(x),
+                else => return error.DataOffsetTypeMismatch,
+            },
+        };
         const base: usize = @intCast(offset);
         if (base + seg.bytes.len > mem.data.len) return error.DataOutOfBounds;
         @memcpy(mem.data[base .. base + seg.bytes.len], seg.bytes);
@@ -716,7 +728,7 @@ test "instantiate elem non-i32 offset traps" {
     var st = Store.init(testing.allocator);
     defer st.deinit();
 
-    try testing.expectError(error.ElemOffsetNotI32, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+    try testing.expectError(error.ElemOffsetTypeMismatch, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
 }
 
 test "instantiate elem invalid func index traps" {
@@ -838,7 +850,7 @@ test "instantiate data non-i32 offset traps" {
     var st = Store.init(testing.allocator);
     defer st.deinit();
 
-    try testing.expectError(error.DataOffsetNotI32, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
+    try testing.expectError(error.DataOffsetTypeMismatch, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
 }
 
 test "instantiate import is resolved in order" {

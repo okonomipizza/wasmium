@@ -276,10 +276,9 @@ pub const Interpreter = struct {
                     };
 
                     // 要素インデックスを pop（引数の上に積まれている）。
-                    const i = self.popI32();
-                    const idx: u32 = @bitCast(i);
+                    const idx: u64 = self.popAddr(table.type.limits.addr_type);
                     if (idx >= elements.len) return error.UndefinedElement;
-                    const callee = elements[idx] orelse return error.UndefinedElement;
+                    const callee = elements[@intCast(idx)] orelse return error.UndefinedElement;
 
                     if (!self.store.func(callee).type.eql(expected)) return error.IndirectCallTypeMismatch;
 
@@ -333,12 +332,11 @@ pub const Interpreter = struct {
                     const inst = self.frames.items[self.frames.items.len - 1].inst;
                     if (ti >= inst.tables.len) return error.InvalidTableIndex;
                     const table = self.store.table(inst.tables[ti]);
-                    const i = self.popI32();
-                    const idx: u32 = @bitCast(i);
+                    const idx: u64 = self.popAddr(table.type.limits.addr_type);
                     if (idx >= table.len()) return error.UndefinedElement;
                     switch (table.elements) {
-                        .funcs => |es| try self.push(.{ .funcref = es[idx] }),
-                        .externs => |es| try self.push(.{ .externref = es[idx] }),
+                        .funcs => |es| try self.push(.{ .funcref = es[@intCast(idx)] }),
+                        .externs => |es| try self.push(.{ .externref = es[@intCast(idx)] }),
                     }
                 },
                 .table_set => |ti| {
@@ -346,15 +344,14 @@ pub const Interpreter = struct {
                     if (ti >= inst.tables.len) return error.InvalidTableIndex;
                     const table = self.store.table(inst.tables[ti]);
                     const v = self.stack.pop().?;
-                    const i = self.popI32();
-                    const idx: u32 = @bitCast(i);
+                    const idx: u64 = self.popAddr(table.type.limits.addr_type);
                     if (idx >= table.len()) return error.UndefinedElement;
                     switch (table.elements) {
-                        .funcs => |es| es[idx] = switch (v) {
+                        .funcs => |es| es[@intCast(idx)] = switch (v) {
                             .funcref => |fa| fa,
                             else => null,
                         },
-                        .externs => |es| es[idx] = switch (v) {
+                        .externs => |es| es[@intCast(idx)] = switch (v) {
                             .externref => |p| p,
                             else => null,
                         },
@@ -486,45 +483,50 @@ pub const Interpreter = struct {
                 // memory size / grow
                 .memory_size => {
                     const mem = try self.currentMemory();
-                    try self.push(.{ .i32 = @intCast(mem.data.len / store.PAGE_SIZE) });
+                    const pages: u64 = mem.data.len / store.PAGE_SIZE;
+                    try self.pushAddr(mem.type.limits.addr_type, pages);
                 },
                 .memory_grow => {
-                    const delta = self.popI32();
+                    const mem = try self.currentMemory();
+                    const at = mem.type.limits.addr_type;
+                    const delta = self.popAddrSigned(at);
                     const mem_addr = try self.currentMemAddr();
-                    const old: i32 = if (delta < 0)
-                        -1
+                    const result: u64 = if (delta < 0)
+                        std.math.maxInt(u64)
                     else if (try self.store.growMem(mem_addr, @intCast(delta))) |old_pages|
-                        @intCast(old_pages)
+                        old_pages
                     else
-                        -1;
-                    try self.push(.{ .i32 = old });
+                        std.math.maxInt(u64);
+                    try self.pushAddr(at, result);
                 },
 
                 // bulk memory
                 .memory_fill => {
-                    // スタック順: d, val, n（n が先頭）。
-                    const n = self.popI32();
+                    // スタック順: d, val, n（n が先頭）。val は常に i32（バイト値）。
+                    const mem = try self.currentMemory();
+                    const at = mem.type.limits.addr_type;
+                    const n = self.popAddr(at);
                     const val = self.popI32();
-                    const d = self.popI32();
-                    const data = (try self.currentMemory()).data;
-                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
-                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
-                    if (dst + len > data.len) return error.OutOfBoundsMemoryAccess;
-                    @memset(data[@intCast(dst)..][0..@intCast(len)], @truncate(@as(u32, @bitCast(val))));
+                    const d = self.popAddr(at);
+                    const data = mem.data;
+                    const end = std.math.add(u64, d, n) catch return error.OutOfBoundsMemoryAccess;
+                    if (end > data.len) return error.OutOfBoundsMemoryAccess;
+                    @memset(data[@intCast(d)..][0..@intCast(n)], @truncate(@as(u32, @bitCast(val))));
                 },
                 .memory_copy => {
                     // スタック順: d, s, n（n が先頭）。
-                    const n = self.popI32();
-                    const s = self.popI32();
-                    const d = self.popI32();
-                    const data = (try self.currentMemory()).data;
-                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
-                    const src: u64 = @as(u64, @as(u32, @bitCast(s)));
-                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
-                    if (dst + len > data.len) return error.OutOfBoundsMemoryAccess;
-                    if (src + len > data.len) return error.OutOfBoundsMemoryAccess;
+                    const mem = try self.currentMemory();
+                    const at = mem.type.limits.addr_type;
+                    const n = self.popAddr(at);
+                    const s = self.popAddr(at);
+                    const d = self.popAddr(at);
+                    const data = mem.data;
+                    const end_d = std.math.add(u64, d, n) catch return error.OutOfBoundsMemoryAccess;
+                    if (end_d > data.len) return error.OutOfBoundsMemoryAccess;
+                    const end_s = std.math.add(u64, s, n) catch return error.OutOfBoundsMemoryAccess;
+                    if (end_s > data.len) return error.OutOfBoundsMemoryAccess;
                     // 重複領域も正しくコピー（memmove 相当）。
-                    @memmove(data[@intCast(dst)..][0..@intCast(len)], data[@intCast(src)..][0..@intCast(len)]);
+                    @memmove(data[@intCast(d)..][0..@intCast(n)], data[@intCast(s)..][0..@intCast(n)]);
                 },
                 .memory_init => |mi| {
                     // スタック順: d, s, n（n が先頭）。d はメモリ先頭、s はセグメント先頭。
@@ -533,16 +535,17 @@ pub const Interpreter = struct {
                     if (mi.data_idx >= inst.data.len) return error.InvalidDataIndex;
                     const seg = self.store.data(inst.data[mi.data_idx]);
                     if (seg.dropped) return error.DroppedSegment;
-                    const n = self.popI32();
-                    const s = self.popI32();
-                    const d = self.popI32();
-                    const mem_data = self.store.mem(inst.mems[mi.mem_idx]).data;
-                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
-                    const src: u64 = @as(u64, @as(u32, @bitCast(s)));
-                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
-                    if (dst + len > mem_data.len) return error.OutOfBoundsMemoryAccess;
-                    if (src + len > seg.bytes.len) return error.OutOfBoundsMemoryAccess;
-                    @memcpy(mem_data[@intCast(dst)..][0..@intCast(len)], seg.bytes[@intCast(src)..][0..@intCast(len)]);
+                    const mem = self.store.mem(inst.mems[mi.mem_idx]);
+                    const at = mem.type.limits.addr_type;
+                    const n = self.popAddr(at);
+                    const s = self.popAddr(at);
+                    const d = self.popAddr(at);
+                    const mem_data = mem.data;
+                    const end_d = std.math.add(u64, d, n) catch return error.OutOfBoundsMemoryAccess;
+                    if (end_d > mem_data.len) return error.OutOfBoundsMemoryAccess;
+                    const end_s = std.math.add(u64, s, n) catch return error.OutOfBoundsMemoryAccess;
+                    if (end_s > seg.bytes.len) return error.OutOfBoundsMemoryAccess;
+                    @memcpy(mem_data[@intCast(d)..][0..@intCast(n)], seg.bytes[@intCast(s)..][0..@intCast(n)]);
                 },
                 .data_drop => |di| {
                     const inst = self.frames.items[self.frames.items.len - 1].inst;
@@ -555,32 +558,35 @@ pub const Interpreter = struct {
                     const inst = self.frames.items[self.frames.items.len - 1].inst;
                     if (ti >= inst.tables.len) return error.InvalidTableIndex;
                     const table = self.store.table(inst.tables[ti]);
-                    try self.push(.{ .i32 = @intCast(table.len()) });
+                    try self.pushAddr(table.type.limits.addr_type, table.len());
                 },
                 .table_grow => |ti| {
                     const inst = self.frames.items[self.frames.items.len - 1].inst;
                     if (ti >= inst.tables.len) return error.InvalidTableIndex;
-                    const delta_i = self.popI32();
+                    const table = self.store.table(inst.tables[ti]);
+                    const at = table.type.limits.addr_type;
+                    const delta = self.popAddrSigned(at);
                     const init_val = self.stack.pop().?;
-                    if (delta_i < 0) {
-                        try self.push(.{ .i32 = -1 });
-                    } else {
-                        const old = try self.store.growTable(inst.tables[ti], @intCast(delta_i), init_val);
-                        try self.push(.{ .i32 = if (old) |o| @intCast(o) else -1 });
-                    }
+                    const result: u64 = if (delta < 0)
+                        std.math.maxInt(u64)
+                    else if (try self.store.growTable(inst.tables[ti], @intCast(delta), init_val)) |old|
+                        @intCast(old)
+                    else
+                        std.math.maxInt(u64);
+                    try self.pushAddr(at, result);
                 },
                 .table_fill => |ti| {
                     const inst = self.frames.items[self.frames.items.len - 1].inst;
                     if (ti >= inst.tables.len) return error.InvalidTableIndex;
                     const table = self.store.table(inst.tables[ti]);
-                    const n = self.popI32();
+                    const at = table.type.limits.addr_type;
+                    const n = self.popAddr(at);
                     const v = self.stack.pop().?;
-                    const i = self.popI32();
-                    const start: u64 = @as(u64, @as(u32, @bitCast(i)));
-                    const count: u64 = @as(u64, @as(u32, @bitCast(n)));
-                    if (start + count > table.len()) return error.UndefinedElement;
-                    const s: usize = @intCast(start);
-                    const c: usize = @intCast(count);
+                    const i = self.popAddr(at);
+                    const end = std.math.add(u64, i, n) catch return error.UndefinedElement;
+                    if (end > table.len()) return error.UndefinedElement;
+                    const s: usize = @intCast(i);
+                    const c: usize = @intCast(n);
                     switch (table.elements) {
                         .funcs => |es| {
                             const val: ?store.FuncAddr = switch (v) {
@@ -606,17 +612,17 @@ pub const Interpreter = struct {
                     const seg = self.store.elem(inst.elems[ti.elem_idx]);
                     if (seg.dropped) return error.DroppedSegment;
                     const table = self.store.table(inst.tables[ti.table_idx]);
-                    const n = self.popI32();
-                    const s = self.popI32();
-                    const d = self.popI32();
-                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
-                    const src: u64 = @as(u64, @as(u32, @bitCast(s)));
-                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
-                    if (dst + len > table.len()) return error.UndefinedElement;
-                    if (src + len > seg.funcs.len) return error.UndefinedElement;
-                    const dst_u: usize = @intCast(dst);
-                    const src_u: usize = @intCast(src);
-                    const len_u: usize = @intCast(len);
+                    const at = table.type.limits.addr_type;
+                    const n = self.popAddr(at);
+                    const s = self.popAddr(at);
+                    const d = self.popAddr(at);
+                    const end_d = std.math.add(u64, d, n) catch return error.UndefinedElement;
+                    if (end_d > table.len()) return error.UndefinedElement;
+                    const end_s = std.math.add(u64, s, n) catch return error.UndefinedElement;
+                    if (end_s > seg.funcs.len) return error.UndefinedElement;
+                    const dst_u: usize = @intCast(d);
+                    const src_u: usize = @intCast(s);
+                    const len_u: usize = @intCast(n);
                     switch (table.elements) {
                         .funcs => |es| {
                             for (0..len_u) |k| {
@@ -641,17 +647,17 @@ pub const Interpreter = struct {
                     if (tc.src >= inst.tables.len) return error.InvalidTableIndex;
                     const dst_table = self.store.table(inst.tables[tc.dst]);
                     const src_table = self.store.table(inst.tables[tc.src]);
-                    const n = self.popI32();
-                    const s = self.popI32();
-                    const d = self.popI32();
-                    const dst: u64 = @as(u64, @as(u32, @bitCast(d)));
-                    const src: u64 = @as(u64, @as(u32, @bitCast(s)));
-                    const len: u64 = @as(u64, @as(u32, @bitCast(n)));
-                    if (dst + len > dst_table.len()) return error.UndefinedElement;
-                    if (src + len > src_table.len()) return error.UndefinedElement;
-                    const dst_u: usize = @intCast(dst);
-                    const src_u: usize = @intCast(src);
-                    const len_u: usize = @intCast(len);
+                    const at = dst_table.type.limits.addr_type;
+                    const n = self.popAddr(at);
+                    const s = self.popAddr(at);
+                    const d = self.popAddr(at);
+                    const end_d = std.math.add(u64, d, n) catch return error.UndefinedElement;
+                    if (end_d > dst_table.len()) return error.UndefinedElement;
+                    const end_s = std.math.add(u64, s, n) catch return error.UndefinedElement;
+                    if (end_s > src_table.len()) return error.UndefinedElement;
+                    const dst_u: usize = @intCast(d);
+                    const src_u: usize = @intCast(s);
+                    const len_u: usize = @intCast(n);
                     switch (dst_table.elements) {
                         .funcs => |de| switch (src_table.elements) {
                             .funcs => |se| @memmove(de[dst_u..][0..len_u], se[src_u..][0..len_u]),
@@ -957,20 +963,24 @@ pub const Interpreter = struct {
 
     /// load 用: アドレスを pop し、境界チェック済みの W バイトを返す。
     fn loadSlice(self: *Interpreter, mem_arg: MemArg, comptime W: usize) Error![]const u8 {
-        const i = self.popI32();
-        const ea: u64 = @as(u64, @as(u32, @bitCast(i))) + @as(u64, mem_arg.offset);
-        const data = (try self.currentMemory()).data;
-        if (ea + W > data.len) return error.OutOfBoundsMemoryAccess;
+        const mem = try self.currentMemory();
+        const base = self.popAddr(mem.type.limits.addr_type);
+        const ea = std.math.add(u64, base, mem_arg.offset) catch return error.OutOfBoundsMemoryAccess;
+        const data = mem.data;
+        const end = std.math.add(u64, ea, W) catch return error.OutOfBoundsMemoryAccess;
+        if (end > data.len) return error.OutOfBoundsMemoryAccess;
         return data[@intCast(ea)..][0..W];
     }
 
     /// store 用: アドレスを pop し、境界チェック済みの W バイトの書き込み先を返す。
     /// 値（スタック先頭）は呼び出し側で先に pop する前提。
     fn storeSlice(self: *Interpreter, mem_arg: MemArg, comptime W: usize) Error![]u8 {
-        const i = self.popI32();
-        const ea: u64 = @as(u64, @as(u32, @bitCast(i))) + @as(u64, mem_arg.offset);
-        const data = (try self.currentMemory()).data;
-        if (ea + W > data.len) return error.OutOfBoundsMemoryAccess;
+        const mem = try self.currentMemory();
+        const base = self.popAddr(mem.type.limits.addr_type);
+        const ea = std.math.add(u64, base, mem_arg.offset) catch return error.OutOfBoundsMemoryAccess;
+        const data = mem.data;
+        const end = std.math.add(u64, ea, W) catch return error.OutOfBoundsMemoryAccess;
+        if (end > data.len) return error.OutOfBoundsMemoryAccess;
         return data[@intCast(ea)..][0..W];
     }
 
@@ -1008,6 +1018,31 @@ pub const Interpreter = struct {
     }
     fn popI64(self: *Interpreter) i64 {
         return self.stack.pop().?.i64;
+    }
+
+    /// アドレス型に応じてメモリ/テーブルのインデックスを pop し、u64 で返す。
+    fn popAddr(self: *Interpreter, at: module.AddrType) u64 {
+        return switch (at) {
+            .i32 => @as(u64, @as(u32, @bitCast(self.popI32()))),
+            .i64 => @bitCast(self.popI64()),
+        };
+    }
+
+    /// アドレス型に応じて符号付きの値を pop し、i64 で返す（memory.grow / table.grow の delta）。
+    fn popAddrSigned(self: *Interpreter, at: module.AddrType) i64 {
+        return switch (at) {
+            .i32 => @as(i64, self.popI32()),
+            .i64 => self.popI64(),
+        };
+    }
+
+    /// アドレス型に応じて u64 値を push する（i32 は下位 32 ビットを取る）。
+    /// grow 系の失敗を示す -1（全ビット 1）も正しく表現できる。
+    fn pushAddr(self: *Interpreter, at: module.AddrType, v: u64) Error!void {
+        switch (at) {
+            .i32 => try self.push(.{ .i32 = @bitCast(@as(u32, @truncate(v))) }),
+            .i64 => try self.push(.{ .i64 = @bitCast(v) }),
+        }
     }
     fn popF32(self: *Interpreter) f32 {
         return self.stack.pop().?.f32;
@@ -3002,6 +3037,67 @@ test "memory.grow negative delta returns -1" {
     try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
 }
 
+const noMax64 = module.Limits{ .min = 1, .max = null, .addr_type = .i64 };
+
+test "memory64 i32.load reads value via i64 address" {
+    // i64.const 0; i32.const 42; i32.store; i64.const 0; i32.load（アドレスが i64）
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x42, 0x00, 0x41, 0x2A, 0x36, 0x00, 0x00, 0x42, 0x00, 0x28, 0x00, 0x00, 0x0B }, .{ .limits = noMax64 }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "memory64 size returns i64 page count" {
+    // memory.size（結果は i64）
+    var fx = try makeMemFixture(&.{}, &.{.i64}, &.{ 0x3F, 0x00, 0x0B }, .{ .limits = noMax64 }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i64 = 1 }, r[0]);
+}
+
+test "memory64 grow takes i64 delta and returns i64 old size" {
+    // i64.const 1; memory.grow
+    var fx = try makeMemFixture(&.{}, &.{.i64}, &.{ 0x42, 0x01, 0x40, 0x00, 0x0B }, .{ .limits = noMax64 }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i64 = 1 }, r[0]);
+    try testing.expectEqual(@as(usize, 2 * store.PAGE_SIZE), fx.store.mem(fx.mem_addr).data.len);
+}
+
+test "memory64 fill uses i64 indices" {
+    // i64.const 0; i32.const 42; i64.const 4; memory.fill（先頭 4 バイトを 42 で埋める）
+    var fx = try makeMemFixture(&.{}, &.{}, &.{
+        0x42, 0x00, 0x41, 0x2A, 0x42, 0x04, 0xFC, 0x0B, 0x00, 0x0B,
+    }, .{ .limits = noMax64 }, &.{});
+    defer fx.deinit();
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 42, 42, 42, 42 }, fx.store.mem(fx.mem_addr).data[0..4]);
+}
+
+test "memory64 copy uses i64 indices" {
+    // data[0..4] = {1,2,3,4}; i64.const 1; i64.const 0; i64.const 3; memory.copy → {1,1,2,3}
+    var fx = try makeMemFixture(&.{}, &.{}, &.{
+        0x42, 0x01, 0x42, 0x00, 0x42, 0x03, 0xFC, 0x0A, 0x00, 0x00, 0x0B,
+    }, .{ .limits = noMax64 }, &.{});
+    defer fx.deinit();
+    const data = fx.store.mem(fx.mem_addr).data;
+    const initial = [_]u8{ 1, 2, 3, 4 };
+    @memcpy(data[0..4], &initial);
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 2, 3 }, data[0..4]);
+}
+
+test "memory64 grow huge delta returns -1 instead of overflowing" {
+    // i64.const 2^48; memory.grow — new_pages * PAGE_SIZE が u64 を溢れる。
+    // オーバーフローせず -1（maxInt(u64) を i64 として bitCast）を返す。
+    var fx = try makeMemFixture(&.{}, &.{.i64}, &.{
+        0x42, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40, 0x40, 0x00, 0x0B,
+    }, .{ .limits = noMax64 }, &.{});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i64 = -1 }, r[0]);
+}
+
 test "ref.null funcref and ref.is_null" {
     const code = [_]u8{ 0xD0, 0x70, 0xD1, 0x0B }; // ref.null funcref; ref.is_null
     var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
@@ -3106,6 +3202,35 @@ test "table.fill writes reference over range" {
     try testing.expect(es[2] == null);
 }
 
+test "table64 get reads funcref via i64 index" {
+    var fx = try makeTableFixture64(&.{
+        .{ .params = &.{}, .results = &.{.funcref}, .code = &.{ 0x42, 0x00, 0x25, 0x00, 0x0B } }, // i64.const 0; table.get 0
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .funcref = fx.addrs[0] }, r[0]);
+}
+
+test "table64 set writes funcref via i64 index" {
+    var fx = try makeTableFixture64(&.{
+        .{ .params = &.{}, .results = &.{}, .code = &.{ 0x42, 0x00, 0xD2, 0x01, 0x26, 0x00, 0x0B } }, // i64.const 0; ref.func 1; table.set 0
+        .{ .params = &.{}, .results = &.{}, .code = &.{0x0B} },
+    }, 1);
+    defer fx.deinit();
+    _ = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(fx.addrs[1], fx.interp.store.table(fx.table_addr).elements.funcs[0].?);
+}
+
+test "table64 size returns i64 count" {
+    var fx = try makeTableFixture64(&.{
+        .{ .params = &.{}, .results = &.{.i64}, .code = &.{ 0xFC, 0x10, 0x00, 0x0B } }, // table.size 0
+    }, 3);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i64 = 3 }, r[0]);
+}
+
 var extern_payload: u32 = 42;
 
 fn hostReturnsExternref(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
@@ -3188,6 +3313,12 @@ test "externref from host function via ref.is_null" {
     try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
 }
 
+const TableSpec = struct {
+    params: []const ValType,
+    results: []const ValType,
+    code: []const u8,
+};
+
 const TableFixture = struct {
     arena: std.heap.ArenaAllocator,
     store: *Store,
@@ -3207,12 +3338,23 @@ const TableFixture = struct {
 /// 各関数 i が型 i を使う。加えてサイズ table_size のテーブルを 1 つ
 /// 割り当て、インスタンスの tables[0] に対応付ける（要素は全て null）。
 fn makeTableFixture(
-    comptime specs: []const struct {
-        params: []const ValType,
-        results: []const ValType,
-        code: []const u8,
-    },
+    comptime specs: []const TableSpec,
     table_size: u64,
+) !TableFixture {
+    return makeTableFixtureTyped(specs, .{ .elem_type = .funcref, .limits = .{ .min = table_size, .max = null } });
+}
+
+/// table64 用フィクスチャ（addr_type = .i64）。
+fn makeTableFixture64(
+    comptime specs: []const TableSpec,
+    table_size: u64,
+) !TableFixture {
+    return makeTableFixtureTyped(specs, .{ .elem_type = .funcref, .limits = .{ .min = table_size, .max = null, .addr_type = .i64 } });
+}
+
+fn makeTableFixtureTyped(
+    comptime specs: []const TableSpec,
+    table_type: module.TableType,
 ) !TableFixture {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     errdefer arena.deinit();
@@ -3234,7 +3376,7 @@ fn makeTableFixture(
         bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
     }
 
-    const table_addr = try st.allocateTable(.{ .elem_type = .funcref, .limits = .{ .min = table_size, .max = null } });
+    const table_addr = try st.allocateTable(table_type);
 
     const m = try a.create(Module);
     m.* = .{
@@ -3314,6 +3456,17 @@ test "call_indirect out of bounds element traps" {
     try testing.expectError(error.UndefinedElement, fx.interp.invoke(fx.addrs[1], &.{}));
 }
 
+test "table64 call_indirect invokes function via i64 index" {
+    var fx = try makeTableFixture64(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x0B } }, // type 0: () -> i32 returns 42
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x42, 0x00, 0x11, 0x00, 0x00, 0x0B } }, // caller: i64.const 0; call_indirect 0 0
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
+    const r = try fx.interp.invoke(fx.addrs[1], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
 test "call_indirect invalid type index traps" {
     var fx = try makeTableFixture(&.{
         .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } },
@@ -3385,6 +3538,44 @@ test "end-to-end: data segment initializes memory read by i32.load" {
         0x05, 0x03, 0x01, 0x00, 0x01, // memory: 1, min 1
         0x0B, 0x0A, 0x01, 0x00, 0x41, 0x00, 0x0B, 0x04, 0x2A, 0x00, 0x00, 0x00, // data: i32 42 at offset 0
         0x0A, 0x09, 0x01, 0x07, 0x00, 0x41, 0x00, 0x28, 0x02, 0x00, 0x0B, // code: i32.const 0 i32.load
+    };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var dec = decoder.Decoder.init(a, &bytes);
+    const m = try a.create(Module);
+    m.* = try dec.decode();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+
+    var inst = try instance.instantiate(a, &st, 0, m, &.{});
+
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = &inst;
+
+    var interp = Interpreter.init(testing.allocator, &st, modules, instances, &.{});
+    defer interp.deinit();
+
+    const r = try interp.invoke(inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "end-to-end: memory64 data segment initializes memory read by i32.load" {
+    const decoder = @import("decoder.zig");
+    // (module (type (func (result i32))) (func (type 0) i64.const 0 i32.load)
+    //         (memory i64 1) (data (i64.const 0) "\2a\00\00\00"))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, // type: () -> i32
+        0x03, 0x02, 0x01, 0x00, // function: 1 (type 0)
+        0x05, 0x03, 0x01, 0x04, 0x01, // memory: 1, i64, min 1
+        0x0B, 0x0A, 0x01, 0x00, 0x42, 0x00, 0x0B, 0x04, 0x2A, 0x00, 0x00, 0x00, // data: i64.const 0 offset, 42
+        0x0A, 0x09, 0x01, 0x07, 0x00, 0x42, 0x00, 0x28, 0x02, 0x00, 0x0B, // code: i64.const 0; i32.load
     };
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

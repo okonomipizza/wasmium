@@ -8,6 +8,7 @@ const ValType = value.ValType;
 const Module = module.Module;
 const FuncType = module.FuncType;
 const Limits = module.Limits;
+const AddrType = module.AddrType;
 const TableType = module.TableType;
 const MemType = module.MemType;
 const GlobalType = module.GlobalType;
@@ -451,11 +452,15 @@ pub const Decoder = struct {
 
 fn readLimits(sr: *Reader) Error!Limits {
     const flag = try sr.readByte();
-    return switch (flag) {
-        0x00 => .{ .min = try sr.readUleb64(), .max = null },
-        0x01 => .{ .min = try sr.readUleb64(), .max = try sr.readUleb64() },
-        // 0x04/0x05 は memory64（後回し）
-        else => error.InvalidLimitsFlag,
+    // 有効なフラグは bit0 (0x01: max あり) と bit2 (0x04: i64) のみ。
+    // bit1 (0x02 shared)、bit3 (0x08 custom page size)、その他は対象外。
+    if (flag & ~@as(u8, 0x05) != 0) return error.InvalidLimitsFlag;
+    // bit2 (0x04) は memory64/table64（i64 インデックス）を表す。
+    const addr_type: AddrType = if (flag & 0x04 != 0) .i64 else .i32;
+    return .{
+        .min = try sr.readUleb64(),
+        .max = if (flag & 0x01 != 0) try sr.readUleb64() else null,
+        .addr_type = addr_type,
     };
 }
 
@@ -551,6 +556,53 @@ test "decode module with memory, global, and export" {
     try testing.expectEqual(@as(usize, 1), m.exports.len);
     try testing.expectEqualStrings("g", m.exports[0].name);
     try testing.expectEqual(ExportDesc{ .global = 0 }, m.exports[0].desc);
+}
+
+test "decode memory64 and table64 limits" {
+    // (memory i64 1) と (table i64 1 funcref)。flag bit2 (0x04) で i64 を示す。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x05, 0x03, 0x01, 0x04, 0x01, // memory: 1 mem, flag 0x04 (i64), min 1
+        0x04, 0x04, 0x01, 0x70, 0x04, 0x01, // table: 1 table, funcref, flag 0x04, min 1
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+
+    try testing.expectEqual(@as(usize, 1), m.mems.len);
+    try testing.expectEqual(module.AddrType.i64, m.mems[0].limits.addr_type);
+    try testing.expectEqual(@as(u64, 1), m.mems[0].limits.min);
+
+    try testing.expectEqual(@as(usize, 1), m.tables.len);
+    try testing.expectEqual(module.AddrType.i64, m.tables[0].limits.addr_type);
+    try testing.expectEqual(ValType.funcref, m.tables[0].elem_type);
+}
+
+test "decode memory64 with large min" {
+    // (memory i64 0x1_0000_0000) — min が u32 を超える値。u64 LEB で読めることを確認。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x07, 0x01, 0x04, 0x80, 0x80, 0x80, 0x80, 0x10, // memory: flag 0x04, min = 2^32 (u64 LEB 5 バイト)
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    try testing.expectEqual(module.AddrType.i64, d.module.mems[0].limits.addr_type);
+    try testing.expectEqual(@as(u64, 1 << 32), d.module.mems[0].limits.min);
+}
+
+test "decode rejects shared and custom-page-size limits flags" {
+    // flag bit1 (0x02 shared) と bit3 (0x08 custom page size) は対象外。
+    const shared = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x03, 0x01, 0x02, 0x01, // memory: flag 0x02 (shared), min 1
+    };
+    try testing.expectError(error.InvalidLimitsFlag, decodeWith(&shared));
+
+    const custom = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x03, 0x01, 0x08, 0x01, // memory: flag 0x08 (custom page size), min 1
+    };
+    try testing.expectError(error.InvalidLimitsFlag, decodeWith(&custom));
 }
 
 test "decode v128.const global init" {
