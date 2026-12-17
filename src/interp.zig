@@ -1038,7 +1038,8 @@ pub const Interpreter = struct {
                     .ternary => try self.simdTernary(def.lane, def.family),
                     .cmp => try self.simdCmp(def.lane, def.family, def.sign),
                     .reduce => try self.simdReduce(def.lane, def.family),
-                    .load, .store => return error.UnsupportedOpcode,
+                    .load => try self.simdLoad(def.op, s.imm),
+                    .store => try self.simdStore(def.op, s.imm),
                 }
                 return;
             }
@@ -1182,6 +1183,120 @@ pub const Interpreter = struct {
             out[i] = if (idx < 16) a[idx] else 0;
         }
         try self.push(.{ .v128 = out });
+    }
+
+    // ---- SIMD load/store ----
+
+    fn simdLoad(self: *Interpreter, comptime op: u32, imm: instr.SimdImmPayload) Error!void {
+        switch (op) {
+            0x00 => { // v128.load
+                const b = try self.loadSlice(imm.memarg, 16);
+                var v: [16]u8 = undefined;
+                @memcpy(&v, b);
+                try self.push(.{ .v128 = v });
+            },
+            0x01 => { // v128.load8x8_s
+                const b = try self.loadSlice(imm.memarg, 8);
+                var arr: [8]i16 = undefined;
+                for (b, 0..) |byte, i| arr[i] = @as(i8, @bitCast(byte));
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            0x02 => { // v128.load8x8_u
+                const b = try self.loadSlice(imm.memarg, 8);
+                var arr: [8]i16 = undefined;
+                for (b, 0..) |byte, i| arr[i] = byte;
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            0x03 => { // v128.load16x4_s
+                const b = try self.loadSlice(imm.memarg, 8);
+                var arr: [4]i32 = undefined;
+                for (0..4) |i| arr[i] = @as(i16, @bitCast(readLE(u16, b[i * 2 ..][0..2])));
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            0x04 => { // v128.load16x4_u
+                const b = try self.loadSlice(imm.memarg, 8);
+                var arr: [4]i32 = undefined;
+                for (0..4) |i| arr[i] = readLE(u16, b[i * 2 ..][0..2]);
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            0x05 => { // v128.load32x2_s
+                const b = try self.loadSlice(imm.memarg, 8);
+                var arr: [2]i64 = undefined;
+                for (0..2) |i| arr[i] = @as(i32, @bitCast(readLE(u32, b[i * 4 ..][0..4])));
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            0x06 => { // v128.load32x2_u
+                const b = try self.loadSlice(imm.memarg, 8);
+                var arr: [2]i64 = undefined;
+                for (0..2) |i| arr[i] = readLE(u32, b[i * 4 ..][0..4]);
+                try self.push(.{ .v128 = @bitCast(arr) });
+            },
+            0x07 => { // v128.load8_splat
+                const b = try self.loadSlice(imm.memarg, 1);
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(16, i8), @splat(@as(i8, @bitCast(b[0]))))) });
+            },
+            0x08 => { // v128.load16_splat
+                const b = try self.loadSlice(imm.memarg, 2);
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(8, i16), @splat(@as(i16, @bitCast(readLE(u16, b)))))) });
+            },
+            0x09 => { // v128.load32_splat
+                const b = try self.loadSlice(imm.memarg, 4);
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(4, i32), @splat(@as(i32, @bitCast(readLE(u32, b)))))) });
+            },
+            0x0A => { // v128.load64_splat
+                const b = try self.loadSlice(imm.memarg, 8);
+                try self.push(.{ .v128 = @bitCast(@as(@Vector(2, i64), @splat(@as(i64, @bitCast(readLE(u64, b)))))) });
+            },
+            0x5C => { // v128.load32_zero
+                const b = try self.loadSlice(imm.memarg, 4);
+                try self.push(.{ .v128 = @bitCast([2]i64{ readLE(u32, b), 0 }) });
+            },
+            0x5D => { // v128.load64_zero
+                const b = try self.loadSlice(imm.memarg, 8);
+                try self.push(.{ .v128 = @bitCast([2]i64{ @as(i64, @bitCast(readLE(u64, b))), 0 }) });
+            },
+            0x54 => return self.simdLoadLane(.i8x16, imm.memarg_lane.memarg, imm.memarg_lane.lane),
+            0x55 => return self.simdLoadLane(.i16x8, imm.memarg_lane.memarg, imm.memarg_lane.lane),
+            0x56 => return self.simdLoadLane(.i32x4, imm.memarg_lane.memarg, imm.memarg_lane.lane),
+            0x57 => return self.simdLoadLane(.i64x2, imm.memarg_lane.memarg, imm.memarg_lane.lane),
+            else => unreachable,
+        }
+    }
+
+    fn simdStore(self: *Interpreter, comptime op: u32, imm: instr.SimdImmPayload) Error!void {
+        switch (op) {
+            0x0B => { // v128.store
+                const v = self.popV128();
+                const dst = try self.storeSlice(imm.memarg, 16);
+                @memcpy(dst, &v);
+            },
+            0x58 => return self.simdStoreLane(.i8x16, imm.memarg_lane.memarg, imm.memarg_lane.lane),
+            0x59 => return self.simdStoreLane(.i16x8, imm.memarg_lane.memarg, imm.memarg_lane.lane),
+            0x5A => return self.simdStoreLane(.i32x4, imm.memarg_lane.memarg, imm.memarg_lane.lane),
+            0x5B => return self.simdStoreLane(.i64x2, imm.memarg_lane.memarg, imm.memarg_lane.lane),
+            else => unreachable,
+        }
+    }
+
+    fn simdLoadLane(self: *Interpreter, comptime lane: instr.SimdLane, mem: MemArg, idx: u8) Error!void {
+        const V = LaneUVec(lane);
+        const U = @typeInfo(V).vector.child;
+        const N = @typeInfo(V).vector.len;
+        if (idx >= N) return error.InvalidLaneIndex;
+        var vec: [N]U = @bitCast(self.popV128());
+        const b = try self.loadSlice(mem, @sizeOf(U));
+        vec[idx] = readLE(U, b);
+        try self.push(.{ .v128 = @bitCast(vec) });
+    }
+
+    fn simdStoreLane(self: *Interpreter, comptime lane: instr.SimdLane, mem: MemArg, idx: u8) Error!void {
+        const V = LaneUVec(lane);
+        const U = @typeInfo(V).vector.child;
+        const N = @typeInfo(V).vector.len;
+        if (idx >= N) return error.InvalidLaneIndex;
+        const vec: [N]U = @bitCast(self.popV128());
+        const dst = try self.storeSlice(mem, @sizeOf(U));
+        writeLE(U, dst, vec[idx]);
     }
 
     // ---- SIMD 純演算（unary/binary/ternary/cmp/reduce）----
@@ -3258,6 +3373,34 @@ fn oneFuncModule(a: std.mem.Allocator, result_type: u8, body: []const u8) ![]u8 
     return list.toOwnedSlice(a);
 }
 
+/// 「() -> result_type（単一値）」の 1 関数 + メモリ 1 ページ + アクティブ data
+/// セグメント（オフセット 0）を持つモジュールを組み立てる。data が初期メモリ内容。
+fn oneFuncModuleMem(a: std.mem.Allocator, result_type: u8, data: []const u8, body: []const u8) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(a);
+    try list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+    try list.appendSlice(a, &.{ 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, result_type });
+    try list.appendSlice(a, &.{ 0x03, 0x02, 0x01, 0x00 });
+    try list.appendSlice(a, &.{ 0x05, 0x03, 0x01, 0x00, 0x01 }); // memory: 1, min 1
+    // data セクション: count=1, flag=0 (active memidx 0), offset i32.const 0, len, bytes。
+    try list.append(a, 0x0B);
+    try appendUleb32(&list, a, @intCast(1 + 1 + 3 + 1 + data.len));
+    try list.append(a, 0x01);
+    try list.append(a, 0x00);
+    try list.appendSlice(a, &.{ 0x41, 0x00, 0x0B });
+    try appendUleb32(&list, a, @intCast(data.len));
+    try list.appendSlice(a, data);
+    const body_size = 1 + body.len + 1;
+    try list.append(a, 0x0A);
+    try appendUleb32(&list, a, @intCast(1 + 1 + body_size));
+    try list.append(a, 0x01);
+    try appendUleb32(&list, a, @intCast(body_size));
+    try list.append(a, 0x00);
+    try list.appendSlice(a, body);
+    try list.append(a, 0x0B); // end
+    return list.toOwnedSlice(a);
+}
+
 test "v128.const pushes raw bits" {
     const body = [_]u8{ 0xFD, 0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
     const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
@@ -3792,6 +3935,150 @@ test "i16x8.extmul_low_u zero-extends" {
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
     const expected = [_]u8{ 0xFE, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "v128.load reads 16 bytes" {
+    const data = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const body = [_]u8{ 0x41, 0x00, 0xFD, 0x00, 0x00, 0x00 }; // i32.const 0; v128.load
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &data, &r[0].v128);
+}
+
+test "v128.load8x8_s sign-extends bytes to i16 lanes" {
+    const data = [_]u8{ 0xFF, 0x01, 0x80, 0x7F, 0x00, 0xFE, 0x02, 0x03 };
+    const body = [_]u8{ 0x41, 0x00, 0xFD, 0x01, 0x00, 0x00 }; // i32.const 0; v128.load8x8_s
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0xFF, 0xFF, 0x01, 0x00, 0x80, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0xFE, 0xFF, 0x02, 0x00, 0x03, 0x00 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "v128.load16x4_u zero-extends i16 lanes to i32" {
+    const data = [_]u8{ 0xFF, 0xFF, 0x34, 0x12, 0x00, 0x80, 0xFF, 0x7F };
+    const body = [_]u8{ 0x41, 0x00, 0xFD, 0x04, 0x00, 0x00 }; // i32.const 0; v128.load16x4_u
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0xFF, 0xFF, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0xFF, 0x7F, 0x00, 0x00 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "v128.load32x2_s sign-extends i32 lanes to i64" {
+    const data = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x80 };
+    const body = [_]u8{ 0x41, 0x00, 0xFD, 0x05, 0x00, 0x00 }; // i32.const 0; v128.load32x2_s
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0xFF };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "v128.load8_splat broadcasts a single byte" {
+    const data = [_]u8{0xAB};
+    const body = [_]u8{ 0x41, 0x00, 0xFD, 0x07, 0x00, 0x00 }; // i32.const 0; v128.load8_splat
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{0xAB} ** 16, &r[0].v128);
+}
+
+test "v128.store then v128.load round-trips" {
+    const data = [_]u8{0} ** 16;
+    const body = [_]u8{
+        0x41, 0x00, // i32.const 0（アドレスを先に push）
+        0xFD, 0x0C, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, // v128.const（値）
+        0xFD, 0x0B, 0x00, 0x00, // v128.store
+        0x41, 0x00, 0xFD, 0x00, 0x00, 0x00, // i32.const 0; v128.load
+    };
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B }, &r[0].v128);
+}
+
+test "v128.load8_lane replaces a single lane" {
+    const data = [_]u8{0xAB} ** 16;
+    const body = [_]u8{
+        0x41, 0x00, // i32.const 0（アドレスを先に push）
+        0xFD, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // v128.const（全 FF）
+        0xFD, 0x54, 0x00, 0x00, 0x03, // v128.load8_lane align=0 offset=0 lane=3
+    };
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    var expected = [_]u8{0xFF} ** 16;
+    expected[3] = 0xAB;
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "v128.store8_lane writes a single lane to memory" {
+    const data = [_]u8{0} ** 16;
+    const body = [_]u8{
+        0x41, 0x00, // i32.const 0（アドレスを先に push）
+        0xFD, 0x0C, 0, 0, 0, 0xAB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v128.const（lane3=0xAB）
+        0xFD, 0x58, 0x00, 0x00, 0x03, // v128.store8_lane align=0 offset=0 lane=3
+        0x41, 0x00, 0x2D, 0x00, 0x00, // i32.const 0; i32.load8_u
+    };
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7F, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 0xAB }, r[0]);
+}
+
+test "v128.load32_zero zero-extends to i64x2" {
+    const data = [_]u8{ 0x78, 0x56, 0x34, 0x12 };
+    const body = [_]u8{ 0x41, 0x00, 0xFD, 0x5C, 0x00, 0x00 }; // i32.const 0; v128.load32_zero
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "v128.load out of bounds traps" {
+    const data = [_]u8{0} ** 4;
+    // メモリは 1 ページ（65536 バイト）。末尾アドレス 65535 から 16 バイト読むと範囲外。
+    const body = [_]u8{ 0x41, 0xFF, 0xFF, 0x03, 0xFD, 0x00, 0x00, 0x00 }; // i32.const 65535; v128.load
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.OutOfBoundsMemoryAccess, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "v128.load8_lane out-of-range lane traps" {
+    const data = [_]u8{0xAB} ** 16;
+    const body = [_]u8{
+        0x41, 0x00,
+        0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v128.const
+        0xFD, 0x54, 0x00, 0x00, 0x10, // v128.load8_lane lane=16（範囲外）
+    };
+    const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.InvalidLaneIndex, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
 }
 
 test "memory.init copies passive data segment" {

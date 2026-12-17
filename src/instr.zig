@@ -80,7 +80,7 @@ pub const TableCopy = struct {
 // ---- SIMD（表駆動）----
 
 /// SIMD 命令の即値レイアウト。decode はこれに従い即値を読む。
-pub const SimdImm = enum { none, lane, shuffle, memarg, const16 };
+pub const SimdImm = enum { none, lane, shuffle, memarg, memarg_lane, const16 };
 
 /// SIMD レーン型。レーン演算の対象型とレーン数を表す。
 pub const SimdLane = enum { i8x16, i16x8, i32x4, i64x2, f32x4, f64x2 };
@@ -183,6 +183,7 @@ pub const SimdImmPayload = union(SimdImm) {
     lane: u8,
     shuffle: [16]u8,
     memarg: MemArg,
+    memarg_lane: struct { memarg: MemArg, lane: u8 },
     const16: [16]u8,
 };
 
@@ -193,8 +194,21 @@ pub const SimdInstr = struct {
 };
 
 /// SIMD 命令インベントリ。これが命令表の真実源。op 昇順でなくてもよいが、
-/// 現状は実装済みサブセット（const / splat / extract / replace / shuffle / swizzle）。
+/// 現状は op 昇順に近い並びで、load/store・レーンアクセス・純演算を網羅。
 pub const simd_table = [_]SimdDef{
+    // ---- load/store（memarg）----
+    .{ .op = 0x00, .imm = .memarg, .shape = .load, .lane = .i8x16 }, // v128.load
+    .{ .op = 0x01, .imm = .memarg, .shape = .load, .lane = .i16x8 }, // v128.load8x8_s
+    .{ .op = 0x02, .imm = .memarg, .shape = .load, .lane = .i16x8 }, // v128.load8x8_u
+    .{ .op = 0x03, .imm = .memarg, .shape = .load, .lane = .i32x4 }, // v128.load16x4_s
+    .{ .op = 0x04, .imm = .memarg, .shape = .load, .lane = .i32x4 }, // v128.load16x4_u
+    .{ .op = 0x05, .imm = .memarg, .shape = .load, .lane = .i64x2 }, // v128.load32x2_s
+    .{ .op = 0x06, .imm = .memarg, .shape = .load, .lane = .i64x2 }, // v128.load32x2_u
+    .{ .op = 0x07, .imm = .memarg, .shape = .load, .lane = .i8x16 }, // v128.load8_splat
+    .{ .op = 0x08, .imm = .memarg, .shape = .load, .lane = .i16x8 }, // v128.load16_splat
+    .{ .op = 0x09, .imm = .memarg, .shape = .load, .lane = .i32x4 }, // v128.load32_splat
+    .{ .op = 0x0A, .imm = .memarg, .shape = .load, .lane = .i64x2 }, // v128.load64_splat
+    .{ .op = 0x0B, .imm = .memarg, .shape = .store, .lane = .i8x16 }, // v128.store
     .{ .op = 0x0C, .imm = .const16, .shape = .const16, .lane = .i8x16 }, // v128.const
     .{ .op = 0x0D, .imm = .shuffle, .shape = .shuffle, .lane = .i8x16 }, // i8x16.shuffle
     .{ .op = 0x0E, .imm = .none, .shape = .swizzle, .lane = .i8x16 }, // i8x16.swizzle
@@ -271,6 +285,18 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0x51, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .bitxor },
     .{ .op = 0x52, .imm = .none, .shape = .ternary, .lane = .i8x16, .family = .bitselect },
     .{ .op = 0x53, .imm = .none, .shape = .reduce, .lane = .i8x16, .family = .any_true },
+
+    // ---- load/store lane（memarg + lane）と load_zero ----------------
+    .{ .op = 0x54, .imm = .memarg_lane, .shape = .load, .lane = .i8x16 }, // v128.load8_lane
+    .{ .op = 0x55, .imm = .memarg_lane, .shape = .load, .lane = .i16x8 }, // v128.load16_lane
+    .{ .op = 0x56, .imm = .memarg_lane, .shape = .load, .lane = .i32x4 }, // v128.load32_lane
+    .{ .op = 0x57, .imm = .memarg_lane, .shape = .load, .lane = .i64x2 }, // v128.load64_lane
+    .{ .op = 0x58, .imm = .memarg_lane, .shape = .store, .lane = .i8x16 }, // v128.store8_lane
+    .{ .op = 0x59, .imm = .memarg_lane, .shape = .store, .lane = .i16x8 }, // v128.store16_lane
+    .{ .op = 0x5A, .imm = .memarg_lane, .shape = .store, .lane = .i32x4 }, // v128.store32_lane
+    .{ .op = 0x5B, .imm = .memarg_lane, .shape = .store, .lane = .i64x2 }, // v128.store64_lane
+    .{ .op = 0x5C, .imm = .memarg, .shape = .load, .lane = .i64x2 }, // v128.load32_zero
+    .{ .op = 0x5D, .imm = .memarg, .shape = .load, .lane = .i64x2 }, // v128.load64_zero
 
     // ---- i8x16 ----
     .{ .op = 0x60, .imm = .none, .shape = .unary, .lane = .i8x16, .family = .abs },
@@ -1043,6 +1069,7 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
                     break :shuffle_blk .{ .shuffle = s };
                 },
                 .memarg => .{ .memarg = try readMemArg(r) },
+                .memarg_lane => .{ .memarg_lane = .{ .memarg = try readMemArg(r), .lane = try r.readByte() } },
                 .const16 => const16_blk: {
                     var c: [16]u8 = undefined;
                     @memcpy(&c, try r.readBytes(16));
@@ -1268,9 +1295,31 @@ test "decode i8x16.shuffle reads 16-byte mask" {
 }
 
 test "decode rejects unimplemented 0xFD subopcode" {
-    // 0xFD 0x00（v128.load）は有効な SIMD 命令だが、load 族は未実装。UnsupportedOpcode。
-    const code = [_]u8{ 0xFD, 0x00, 0x0B };
+    // 0xFD 0x65 は未割り当て（reserved）の SIMD サブオペコード。UnsupportedOpcode。
+    const code = [_]u8{ 0xFD, 0x65, 0x0B };
     try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
+}
+
+test "decode v128.load reads memarg" {
+    // 0xFD 0x00 align=4 offset=8 → memarg。
+    const code = [_]u8{ 0xFD, 0x00, 0x04, 0x08, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const s = d.instructions[0].simd;
+    try testing.expectEqual(@as(u32, 0x00), s.op);
+    try testing.expectEqual(@as(u32, 4), s.imm.memarg.alignment);
+    try testing.expectEqual(@as(u32, 8), s.imm.memarg.offset);
+}
+
+test "decode v128.load8_lane reads memarg and lane" {
+    // 0xFD 0x54 align=0 offset=0 lane=5 → memarg + lane。
+    const code = [_]u8{ 0xFD, 0x54, 0x00, 0x00, 0x05, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const s = d.instructions[0].simd;
+    try testing.expectEqual(@as(u32, 0x54), s.op);
+    try testing.expectEqual(@as(u32, 0), s.imm.memarg_lane.memarg.alignment);
+    try testing.expectEqual(@as(u8, 5), s.imm.memarg_lane.lane);
 }
 
 test "decode bulk memory memidx is uleb not byte" {
