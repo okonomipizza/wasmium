@@ -1335,9 +1335,24 @@ pub const Interpreter = struct {
         };
     }
 
+    /// narrowing 演算のソースレーン（2 倍幅・半分レーン）。
+    fn doubleLane(comptime lane: instr.SimdLane) instr.SimdLane {
+        return switch (lane) {
+            .i8x16 => .i16x8,
+            .i16x8 => .i32x4,
+            .i32x4 => .i64x2,
+            else => unreachable,
+        };
+    }
+
     fn simdUnary(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
         switch (family) {
             .extadd_pairwise_s, .extadd_pairwise_u => return self.simdExtadd(lane, family),
+            .extend_low_s, .extend_high_s, .extend_low_u, .extend_high_u => return self.simdExtend(lane, family),
+            .trunc_sat_s, .trunc_sat_u => return self.simdTruncSat(lane, family == .trunc_sat_s),
+            .convert_s, .convert_u => return self.simdConvert(lane, family == .convert_s),
+            .demote_zero => return self.simdDemote(),
+            .promote_low => return self.simdPromote(),
             else => {},
         }
         const V = LaneVec(lane);
@@ -1378,6 +1393,7 @@ pub const Interpreter = struct {
                 return self.push(.{ .v128 = dotI16x8S(a, b) });
             },
             .extmul_low_s, .extmul_high_s, .extmul_low_u, .extmul_high_u => return self.simdExtmul(lane, family),
+            .narrow_s, .narrow_u => return self.simdNarrow(lane, family == .narrow_s),
             else => {},
         }
         const V = LaneVec(lane);
@@ -1460,6 +1476,78 @@ pub const Interpreter = struct {
         const b: S = @bitCast(self.popV128());
         const a: S = @bitCast(self.popV128());
         const r: W = extmul(W, family, a, b);
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdExtend(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
+        const W = LaneVec(lane);
+        const S = LaneVec(halfLane(lane));
+        const a: S = @bitCast(self.popV128());
+        const high = switch (family) {
+            .extend_high_s, .extend_high_u => true,
+            else => false,
+        };
+        const signed = switch (family) {
+            .extend_low_s, .extend_high_s => true,
+            else => false,
+        };
+        const r: W = widen(W, high, signed, a);
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdNarrow(self: *Interpreter, comptime lane: instr.SimdLane, comptime signed: bool) Error!void {
+        const W = LaneVec(doubleLane(lane));
+        const N = LaneVec(lane);
+        const b: W = @bitCast(self.popV128());
+        const a: W = @bitCast(self.popV128());
+        const r: N = narrowVec(N, signed, a, b);
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdTruncSat(self: *Interpreter, comptime lane: instr.SimdLane, comptime signed: bool) Error!void {
+        const F = LaneVec(lane);
+        const a: F = @bitCast(self.popV128());
+        var r: @Vector(4, i32) = undefined;
+        inline for (0..@typeInfo(F).vector.len) |i| {
+            const z: f64 = @floatCast(a[i]);
+            r[i] = if (signed) truncSatI32S(z) else truncSatI32U(z);
+        }
+        // _zero 変種（f64x2 ソース）は上位 2 レーンを 0 にする。
+        if (@typeInfo(F).vector.len == 2) {
+            r[2] = 0;
+            r[3] = 0;
+        }
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdConvert(self: *Interpreter, comptime lane: instr.SimdLane, comptime signed: bool) Error!void {
+        const F = LaneVec(lane);
+        const a: @Vector(4, i32) = @bitCast(self.popV128());
+        var r: F = undefined;
+        inline for (0..@typeInfo(F).vector.len) |i| {
+            r[i] = if (signed)
+                @floatFromInt(a[i])
+            else
+                @floatFromInt(@as(u32, @bitCast(a[i])));
+        }
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdDemote(self: *Interpreter) Error!void {
+        const a: @Vector(2, f64) = @bitCast(self.popV128());
+        var r: @Vector(4, f32) = undefined;
+        r[0] = @floatCast(a[0]);
+        r[1] = @floatCast(a[1]);
+        r[2] = 0;
+        r[3] = 0;
+        try self.push(.{ .v128 = @bitCast(r) });
+    }
+
+    fn simdPromote(self: *Interpreter) Error!void {
+        const a: @Vector(4, f32) = @bitCast(self.popV128());
+        var r: @Vector(2, f64) = undefined;
+        r[0] = @floatCast(a[0]);
+        r[1] = @floatCast(a[1]);
         try self.push(.{ .v128 = @bitCast(r) });
     }
 
@@ -1694,6 +1782,32 @@ pub const Interpreter = struct {
             r[i] = xw +% yw;
         }
         return r;
+    }
+
+    /// narrowing: a が下位 N レーン、b が上位 N レーン。各 wider レーンを narrower に飽和。
+    fn narrowVec(comptime N: type, comptime signed: bool, a: anytype, b: @TypeOf(a)) N {
+        const m = @typeInfo(@TypeOf(a)).vector.len; // ソースレーン数（result の半分）
+        const NE = @typeInfo(N).vector.child;
+        var r: N = undefined;
+        inline for (0..m) |i| {
+            r[i] = satNarrow(NE, signed, a[i]);
+            r[m + i] = satNarrow(NE, signed, b[i]);
+        }
+        return r;
+    }
+
+    fn satNarrow(comptime NE: type, comptime signed: bool, x: anytype) NE {
+        const SE = @TypeOf(x);
+        if (signed) {
+            return @intCast(std.math.clamp(x, @as(SE, std.math.minInt(NE)), @as(SE, std.math.maxInt(NE))));
+        }
+        const SU = std.meta.Int(.unsigned, @bitSizeOf(SE));
+        const NEU = std.meta.Int(.unsigned, @bitSizeOf(NE));
+        const xu: SU = @bitCast(x);
+        const maxu: SU = @intCast(std.math.maxInt(NEU));
+        const clamped: SU = @min(xu, maxu);
+        const clamped8: NEU = @intCast(clamped);
+        return @bitCast(clamped8);
     }
 
     const Cmp = enum { lt, gt, lte, gte };
@@ -4079,6 +4193,252 @@ test "v128.load8_lane out-of-range lane traps" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     try testing.expectError(error.InvalidLaneIndex, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+}
+
+test "i16x8.extend_low_i8x16_s sign-extends low 8 bytes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9, 0xF8, // a
+        0xFD, 0x87, 0x01, // i16x8.extend_low_i8x16_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0 }, &r[0].v128);
+}
+
+test "i16x8.extend_high_i8x16_u zero-extends high 8 bytes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9, 0xF8, // a
+        0xFD, 0x8A, 0x01, // i16x8.extend_high_i8x16_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0, 0xFE, 0, 0xFD, 0, 0xFC, 0, 0xFB, 0, 0xFA, 0, 0xF9, 0, 0xF8, 0 }, &r[0].v128);
+}
+
+test "i8x16.narrow_i16x8_s saturates signed to i8" {
+    // a は下位 8 レーン、b は上位 8 レーン。200→127、-200→-128 に飽和。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x64, 0x00, 0x9C, 0xFF, 0xC8, 0x00, 0x38, 0xFF, 0x7F, 0x00, 0x80, 0xFF, 0x00, 0x00, 0x01, 0x00, // a
+        0xFD, 0x0C, 0x2C, 0x01, 0xD4, 0xFE, 0x7E, 0x00, 0x81, 0xFF, 0x05, 0x00, 0xFB, 0xFF, 0x2A, 0x00, 0xD6, 0xFF, // b
+        0xFD, 0x65, // i8x16.narrow_i16x8_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x64, 0x9C, 0x7F, 0x80, 0x7F, 0x80, 0x00, 0x01, 0x7F, 0x80, 0x7E, 0x81, 0x05, 0xFB, 0x2A, 0xD6 }, &r[0].v128);
+}
+
+test "i8x16.narrow_i16x8_u saturates unsigned to u8" {
+    // -1（u16=65535）→ 255、256→255。b は 0..255 の範囲内で不変。
+    const body = [_]u8{
+        0xFD, 0x0C, 0xFF, 0xFF, 0x00, 0x00, 0x64, 0x00, 0x00, 0x01, 0x2C, 0x01, 0xF4, 0x01, 0xE8, 0x03, 0xFF, 0xFF, // a
+        0xFD, 0x0C, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0xFA, 0x00, 0xFB, 0x00, 0xFE, 0x00, 0xFF, 0x00, // b
+        0xFD, 0x66, // i8x16.narrow_i16x8_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0x00, 0x64, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02, 0x03, 0x04, 0xFA, 0xFB, 0xFE, 0xFF }, &r[0].v128);
+}
+
+test "i32x4.trunc_sat_f32x4_s saturates and NaN becomes 0" {
+    // [1.5, -1.5, NaN, 2^32]。2^32 は 2^31 を超えるので max i32 に飽和。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0xC0, 0xBF, 0x00, 0x00, 0xC0, 0x7F, 0x00, 0x00, 0x80, 0x4F, // a
+        0xFD, 0xF8, 0x01, // i32x4.trunc_sat_f32x4_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F }, &r[0].v128);
+}
+
+test "i32x4.trunc_sat_f32x4_u negative and NaN become 0" {
+    // [1.5, -1.5, NaN, 2^32]。-1.5 と NaN は 0、2^32 は max u32 に飽和。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0xC0, 0xBF, 0x00, 0x00, 0xC0, 0x7F, 0x00, 0x00, 0x80, 0x4F, // a
+        0xFD, 0xF9, 0x01, // i32x4.trunc_sat_f32x4_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF }, &r[0].v128);
+}
+
+test "f32x4.convert_i32x4_s converts signed ints to float" {
+    // [1, -2147483648, 2, 3]。-2147483648（0x80000000）は負の f32 に変換。
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 0, 0, 0, 0, 0, 0, 0x80, 2, 0, 0, 0, 3, 0, 0, 0, // a
+        0xFD, 0xFA, 0x01, // f32x4.convert_i32x4_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0xCF, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40 }, &r[0].v128);
+}
+
+test "f32x4.convert_i32x4_u converts unsigned ints to float" {
+    // [1, 0x80000000, 2, 3]。0x80000000 は u32=2147483648 として正の f32 に変換。
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 0, 0, 0, 0, 0, 0, 0x80, 2, 0, 0, 0, 3, 0, 0, 0, // a
+        0xFD, 0xFB, 0x01, // f32x4.convert_i32x4_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x4F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40 }, &r[0].v128);
+}
+
+test "f32x4.demote_f64x2_zero converts and zeroes high lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xC0, // a = [1.5, -2.5]
+        0xFD, 0x5E, // f32x4.demote_f64x2_zero
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x20, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0 }, &r[0].v128);
+}
+
+test "f64x2.promote_low_f32x4 promotes low 2 lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x20, 0xC0, 0x00, 0x00, 0xC6, 0x42, 0x00, 0x00, 0xC8, 0x42, // a = [1.5, -2.5, 99, 100]
+        0xFD, 0x5F, // f64x2.promote_low_f32x4
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xC0 }, &r[0].v128);
+}
+
+test "i32x4.trunc_sat_f64x2_s_zero zeroes high lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0xBF, // a = [1.5, -1.5]
+        0xFD, 0xFC, 0x01, // i32x4.trunc_sat_f64x2_s_zero
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0 }, &r[0].v128);
+}
+
+test "f64x2.convert_low_i32x4_s converts low 2 ints" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 99, 0, 0, 0, 100, 0, 0, 0, // a = [1, -1, 99, 100]
+        0xFD, 0xFE, 0x01, // f64x2.convert_low_i32x4_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0xBF }, &r[0].v128);
+}
+
+test "i64x2.extend_low_i32x4_s sign-extends low 2 lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 99, 0, 0, 0, 100, 0, 0, 0, // a = [1, -1, 99, 100]
+        0xFD, 0xC7, 0x01, // i64x2.extend_low_i32x4_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, &r[0].v128);
+}
+
+test "i32x4.trunc_sat_f64x2_u_zero negative becomes 0" {
+    // [1.5, -1.5]。-1.5 は 0、上位 2 レーンも 0。0xFD サブオペコード（0xFD 0xFD 0x01）の確認。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0xBF, // a = [1.5, -1.5]
+        0xFD, 0xFD, 0x01, // i32x4.trunc_sat_f64x2_u_zero
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &r[0].v128);
+}
+
+test "f64x2.convert_low_i32x4_u converts unsigned low 2 ints" {
+    // 0x80000000 は u32=2147483648 として正の f64 に変換。
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 0, 0, 0, 0, 0, 0, 0x80, 99, 0, 0, 0, 100, 0, 0, 0, // a = [1, 0x80000000, 99, 100]
+        0xFD, 0xFF, 0x01, // f64x2.convert_low_i32x4_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x41 }, &r[0].v128);
+}
+
+test "i16x8.narrow_i32x4_s saturates signed to i16" {
+    // a は下位 4 レーン、b は上位 4 レーン。40000→32767、-40000→-32768 に飽和。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x64, 0x00, 0x00, 0x00, 0x9C, 0xFF, 0xFF, 0xFF, 0x40, 0x9C, 0x00, 0x00, 0xC0, 0x63, 0xFF, 0xFF, // a
+        0xFD, 0x0C, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // b
+        0xFD, 0x85, 0x01, // i16x8.narrow_i32x4_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x64, 0x00, 0x9C, 0xFF, 0xFF, 0x7F, 0x00, 0x80, 0xFF, 0x7F, 0x00, 0x80, 0x00, 0x00, 0x01, 0x00 }, &r[0].v128);
+}
+
+test "i32x4.extend_high_i16x8_u zero-extends high 4 lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 0x01, 0x00, 0xFF, 0xFF, 0x02, 0x00, 0xFE, 0xFF, 0x2C, 0x01, 0xD4, 0xFE, 0x90, 0x01, 0x70, 0xFE, // a
+        0xFD, 0xAA, 0x01, // i32x4.extend_high_i16x8_u
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x2C, 0x01, 0x00, 0x00, 0xD4, 0xFE, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x70, 0xFE, 0x00, 0x00 }, &r[0].v128);
+}
+
+test "i64x2.extend_high_i32x4_s sign-extends high 2 lanes" {
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 0, 0, 0, 2, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x80, // a = [1, 2, -1, 0x80000000]
+        0xFD, 0xC8, 0x01, // i64x2.extend_high_i32x4_s
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0xFF }, &r[0].v128);
 }
 
 test "memory.init copies passive data segment" {

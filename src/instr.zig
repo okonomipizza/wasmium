@@ -154,6 +154,23 @@ pub const SimdFamily = enum {
     extmul_high_s,
     extmul_low_u,
     extmul_high_u,
+    // 拡張（extend）：narrower → wider の符号/ゼロ拡張（low/high 半分）。lane は result（wider）。
+    extend_low_s,
+    extend_high_s,
+    extend_low_u,
+    extend_high_u,
+    // 縮小（narrow）：wider → narrower の飽和。lane は result（narrower）。
+    narrow_s,
+    narrow_u,
+    // float↔int 変換（trunc_sat は float → i32x4、convert は i32x4 → float）。
+    // trunc_sat の lane はソース float、convert の lane は result float。
+    trunc_sat_s,
+    trunc_sat_u,
+    convert_s,
+    convert_u,
+    // float の幅変換（demote は f64x2→f32x4、promote は f32x4→f64x2）。lane は result。
+    demote_zero,
+    promote_low,
     // ビット演算。
     bitand,
     bitor,
@@ -297,6 +314,8 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0x5B, .imm = .memarg_lane, .shape = .store, .lane = .i64x2 }, // v128.store64_lane
     .{ .op = 0x5C, .imm = .memarg, .shape = .load, .lane = .i64x2 }, // v128.load32_zero
     .{ .op = 0x5D, .imm = .memarg, .shape = .load, .lane = .i64x2 }, // v128.load64_zero
+    .{ .op = 0x5E, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .demote_zero }, // f32x4.demote_f64x2_zero
+    .{ .op = 0x5F, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .promote_low }, // f64x2.promote_low_f32x4
 
     // ---- i8x16 ----
     .{ .op = 0x60, .imm = .none, .shape = .unary, .lane = .i8x16, .family = .abs },
@@ -304,6 +323,8 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0x62, .imm = .none, .shape = .unary, .lane = .i8x16, .family = .popcnt },
     .{ .op = 0x63, .imm = .none, .shape = .reduce, .lane = .i8x16, .family = .all_true },
     .{ .op = 0x64, .imm = .none, .shape = .reduce, .lane = .i8x16, .family = .bitmask },
+    .{ .op = 0x65, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .narrow_s }, // i8x16.narrow_i16x8_s
+    .{ .op = 0x66, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .narrow_u }, // i8x16.narrow_i16x8_u
     .{ .op = 0x6B, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .shl },
     .{ .op = 0x6C, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .shr_s },
     .{ .op = 0x6D, .imm = .none, .shape = .binary, .lane = .i8x16, .family = .shr_u },
@@ -331,6 +352,12 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0x82, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .q15mulr_sat_s },
     .{ .op = 0x83, .imm = .none, .shape = .reduce, .lane = .i16x8, .family = .all_true },
     .{ .op = 0x84, .imm = .none, .shape = .reduce, .lane = .i16x8, .family = .bitmask },
+    .{ .op = 0x85, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .narrow_s }, // i16x8.narrow_i32x4_s
+    .{ .op = 0x86, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .narrow_u }, // i16x8.narrow_i32x4_u
+    .{ .op = 0x87, .imm = .none, .shape = .unary, .lane = .i16x8, .family = .extend_low_s }, // i16x8.extend_low_i8x16_s
+    .{ .op = 0x88, .imm = .none, .shape = .unary, .lane = .i16x8, .family = .extend_high_s }, // i16x8.extend_high_i8x16_s
+    .{ .op = 0x89, .imm = .none, .shape = .unary, .lane = .i16x8, .family = .extend_low_u }, // i16x8.extend_low_i8x16_u
+    .{ .op = 0x8A, .imm = .none, .shape = .unary, .lane = .i16x8, .family = .extend_high_u }, // i16x8.extend_high_i8x16_u
     .{ .op = 0x8B, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .shl },
     .{ .op = 0x8C, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .shr_s },
     .{ .op = 0x8D, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .shr_u },
@@ -358,6 +385,10 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0xA1, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .neg },
     .{ .op = 0xA3, .imm = .none, .shape = .reduce, .lane = .i32x4, .family = .all_true },
     .{ .op = 0xA4, .imm = .none, .shape = .reduce, .lane = .i32x4, .family = .bitmask },
+    .{ .op = 0xA7, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .extend_low_s }, // i32x4.extend_low_i16x8_s
+    .{ .op = 0xA8, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .extend_high_s }, // i32x4.extend_high_i16x8_s
+    .{ .op = 0xA9, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .extend_low_u }, // i32x4.extend_low_i16x8_u
+    .{ .op = 0xAA, .imm = .none, .shape = .unary, .lane = .i32x4, .family = .extend_high_u }, // i32x4.extend_high_i16x8_u
     .{ .op = 0xAB, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .shl },
     .{ .op = 0xAC, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .shr_s },
     .{ .op = 0xAD, .imm = .none, .shape = .binary, .lane = .i32x4, .family = .shr_u },
@@ -381,6 +412,10 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0xC1, .imm = .none, .shape = .unary, .lane = .i64x2, .family = .neg },
     .{ .op = 0xC3, .imm = .none, .shape = .reduce, .lane = .i64x2, .family = .all_true },
     .{ .op = 0xC4, .imm = .none, .shape = .reduce, .lane = .i64x2, .family = .bitmask },
+    .{ .op = 0xC7, .imm = .none, .shape = .unary, .lane = .i64x2, .family = .extend_low_s }, // i64x2.extend_low_i32x4_s
+    .{ .op = 0xC8, .imm = .none, .shape = .unary, .lane = .i64x2, .family = .extend_high_s }, // i64x2.extend_high_i32x4_s
+    .{ .op = 0xC9, .imm = .none, .shape = .unary, .lane = .i64x2, .family = .extend_low_u }, // i64x2.extend_low_i32x4_u
+    .{ .op = 0xCA, .imm = .none, .shape = .unary, .lane = .i64x2, .family = .extend_high_u }, // i64x2.extend_high_i32x4_u
     .{ .op = 0xCB, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .shl },
     .{ .op = 0xCC, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .shr_s },
     .{ .op = 0xCD, .imm = .none, .shape = .binary, .lane = .i64x2, .family = .shr_u },
@@ -433,6 +468,14 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0xF5, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .max },
     .{ .op = 0xF6, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .pmin },
     .{ .op = 0xF7, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .pmax },
+    .{ .op = 0xF8, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .trunc_sat_s }, // i32x4.trunc_sat_f32x4_s
+    .{ .op = 0xF9, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .trunc_sat_u }, // i32x4.trunc_sat_f32x4_u
+    .{ .op = 0xFA, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .convert_s }, // f32x4.convert_i32x4_s
+    .{ .op = 0xFB, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .convert_u }, // f32x4.convert_i32x4_u
+    .{ .op = 0xFC, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .trunc_sat_s }, // i32x4.trunc_sat_f64x2_s_zero
+    .{ .op = 0xFD, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .trunc_sat_u }, // i32x4.trunc_sat_f64x2_u_zero
+    .{ .op = 0xFE, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .convert_s }, // f64x2.convert_low_i32x4_s
+    .{ .op = 0xFF, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .convert_u }, // f64x2.convert_low_i32x4_u
 };
 
 /// サブオペコードから表エントリを引く（comptime で [256]?usize の索引表を展開）。
@@ -1295,8 +1338,8 @@ test "decode i8x16.shuffle reads 16-byte mask" {
 }
 
 test "decode rejects unimplemented 0xFD subopcode" {
-    // 0xFD 0x65 は未割り当て（reserved）の SIMD サブオペコード。UnsupportedOpcode。
-    const code = [_]u8{ 0xFD, 0x65, 0x0B };
+    // 0xFD 0x9A は未割り当て（reserved）の SIMD サブオペコード。UnsupportedOpcode。
+    const code = [_]u8{ 0xFD, 0x9A, 0x0B };
     try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
 }
 
