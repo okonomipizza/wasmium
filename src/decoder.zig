@@ -476,6 +476,8 @@ pub const Decoder = struct {
                 0x43 => _ = try sr.readBytes(4), // f32.const
                 0x44 => _ = try sr.readBytes(8), // f64.const
                 0x23 => _ = try sr.readUleb32(), // global.get
+                0x6A, 0x6B, 0x6C => {}, // i32.add/sub/mul（extended const）
+                0x7C, 0x7D, 0x7E => {}, // i64.add/sub/mul（extended const）
                 0xD0 => _ = try value.readHeapType(sr), // ref.null (heaptype)
                 0xD2 => _ = try sr.readUleb32(), // ref.func
                 0xFD => { // v128.const（サブオペコード 0x0C + 16 バイト）

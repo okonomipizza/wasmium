@@ -534,6 +534,10 @@ pub const Instruction = union(enum) {
     call_indirect: CallIndirect,
     return_call: u32,
     return_call_indirect: CallIndirect,
+    /// call_ref（0x14）: 型付き関数参照を呼び出す。即値は期待する型インデックス。
+    call_ref: u32,
+    /// return_call_ref（0x15）: call_ref の末尾呼び出し版。
+    return_call_ref: u32,
 
     // parametric
     drop,
@@ -546,6 +550,14 @@ pub const Instruction = union(enum) {
     ref_null: HeapType,
     ref_is_null,
     ref_func: u32,
+    /// ref.eq（0xD3）: 2 つの参照の同一性比較（i32 を返す）。
+    ref_eq,
+    /// ref.as_non_null（0xD4）: null なら trap、非 null ならそのまま。
+    ref_as_non_null,
+    /// br_on_null（0xD5）: null なら labelidx へ分岐。
+    br_on_null: u32,
+    /// br_on_non_null（0xD6）: 非 null なら labelidx へ分岐。
+    br_on_non_null: u32,
 
     // table
     table_get: u32,
@@ -883,6 +895,8 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
             .type_idx = try r.readUleb32(),
             .table_idx = try r.readUleb32(),
         } },
+        0x14 => .{ .call_ref = try r.readUleb32() },
+        0x15 => .{ .return_call_ref = try r.readUleb32() },
 
         // parametric
         0x1A => .drop,
@@ -908,6 +922,10 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0xD0 => .{ .ref_null = try value.readHeapType(r) },
         0xD1 => .ref_is_null,
         0xD2 => .{ .ref_func = try r.readUleb32() },
+        0xD3 => .ref_eq,
+        0xD4 => .ref_as_non_null,
+        0xD5 => .{ .br_on_null = try r.readUleb32() },
+        0xD6 => .{ .br_on_non_null = try r.readUleb32() },
 
         // memory load
         0x28 => .{ .i32_load = try readMemArg(r) },
@@ -1539,4 +1557,28 @@ test "decode rejects unterminated block" {
 test "decode rejects stray else" {
     const code = [_]u8{ 0x05, 0x0B };
     try testing.expectError(error.UnexpectedElse, decodeWith(&code));
+}
+
+test "decode function reference instructions" {
+    // call_ref 3 ; return_call_ref 4 ; ref.eq ; ref.as_non_null ;
+    // br_on_null 2 ; br_on_non_null 5 ; end
+    const code = [_]u8{
+        0x14, 0x03,
+        0x15, 0x04,
+        0xD3, 0xD4,
+        0xD5, 0x02,
+        0xD6, 0x05,
+        0x0B,
+    };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 7), insns.len);
+    try testing.expectEqual(Instruction{ .call_ref = 3 }, insns[0]);
+    try testing.expectEqual(Instruction{ .return_call_ref = 4 }, insns[1]);
+    try testing.expectEqual(Instruction.ref_eq, insns[2]);
+    try testing.expectEqual(Instruction.ref_as_non_null, insns[3]);
+    try testing.expectEqual(Instruction{ .br_on_null = 2 }, insns[4]);
+    try testing.expectEqual(Instruction{ .br_on_non_null = 5 }, insns[5]);
+    try testing.expectEqual(Instruction.end, insns[6]);
 }

@@ -376,19 +376,44 @@ fn evalConstExpr(
     bytes: []const u8,
 ) Error!Value {
     var r = reader.Reader.init(bytes);
-    var result: Value = .{ .i32 = 0 };
+    var stack: std.ArrayList(Value) = .empty;
+    defer stack.deinit(st.alloc);
     while (true) {
         const op = try r.readByte();
         switch (op) {
-            0x0B => return result, // end
-            0x41 => result = .{ .i32 = try r.readSleb32() },
-            0x42 => result = .{ .i64 = try r.readSleb64() },
-            0x43 => result = .{ .f32 = try readF32(&r) },
-            0x44 => result = .{ .f64 = try readF64(&r) },
+            0x0B => return if (stack.pop()) |v| v else .{ .i32 = 0 }, // end
+            0x41 => try stack.append(st.alloc, .{ .i32 = try r.readSleb32() }),
+            0x42 => try stack.append(st.alloc, .{ .i64 = try r.readSleb64() }),
+            0x43 => try stack.append(st.alloc, .{ .f32 = try readF32(&r) }),
+            0x44 => try stack.append(st.alloc, .{ .f64 = try readF64(&r) }),
             0x23 => {
                 const idx = try r.readUleb32();
                 if (idx >= count) return error.InvalidGlobalIndex;
-                result = st.global(globals[idx]).value;
+                try stack.append(st.alloc, st.global(globals[idx]).value);
+            },
+            0x6A, 0x6B, 0x6C => { // i32.add/sub/mul（extended const）
+                const b = try popConst(st, &stack);
+                const av = try popConst(st, &stack);
+                if (std.meta.activeTag(av) != .i32 or std.meta.activeTag(b) != .i32) return error.InvalidConstExpr;
+                const res: i32 = switch (op) {
+                    0x6A => av.i32 +% b.i32,
+                    0x6B => av.i32 -% b.i32,
+                    0x6C => av.i32 *% b.i32,
+                    else => unreachable,
+                };
+                try stack.append(st.alloc, .{ .i32 = res });
+            },
+            0x7C, 0x7D, 0x7E => { // i64.add/sub/mul（extended const）
+                const b = try popConst(st, &stack);
+                const av = try popConst(st, &stack);
+                if (std.meta.activeTag(av) != .i64 or std.meta.activeTag(b) != .i64) return error.InvalidConstExpr;
+                const res: i64 = switch (op) {
+                    0x7C => av.i64 +% b.i64,
+                    0x7D => av.i64 -% b.i64,
+                    0x7E => av.i64 *% b.i64,
+                    else => unreachable,
+                };
+                try stack.append(st.alloc, .{ .i64 = res });
             },
             0xD0 => { // ref.null (heaptype)
                 const ht = try value.readHeapType(&r);
@@ -396,12 +421,12 @@ fn evalConstExpr(
                     .type_idx => |ti| if (ti >= types.len) return error.InvalidTypeIndex,
                     else => {},
                 }
-                result = value.nullValueForHeapType(ht);
+                try stack.append(st.alloc, value.nullValueForHeapType(ht));
             },
             0xD2 => { // ref.func (funcidx)
                 const idx = try r.readUleb32();
                 if (idx >= funcs.len) return error.InvalidFuncIndex;
-                result = .{ .funcref = funcs[idx] };
+                try stack.append(st.alloc, .{ .funcref = funcs[idx] });
             },
             0xFD => { // v128.const（サブオペコード 0x0C + 16 バイト）
                 const sub = try r.readUleb32();
@@ -409,11 +434,16 @@ fn evalConstExpr(
                 const b = try r.readBytes(16);
                 var v: [16]u8 = undefined;
                 @memcpy(&v, b);
-                result = .{ .v128 = v };
+                try stack.append(st.alloc, .{ .v128 = v });
             },
             else => return error.InvalidConstExpr,
         }
     }
+}
+
+fn popConst(st: *Store, stack: *std.ArrayList(Value)) Error!Value {
+    _ = st;
+    return stack.pop() orelse error.InvalidConstExpr;
 }
 
 fn readF32(r: *reader.Reader) !f32 {
@@ -558,6 +588,57 @@ test "instantiate global.get references earlier global" {
 
     try testing.expectEqual(@as(usize, 2), inst.globals.len);
     try testing.expectEqual(Value{ .i32 = 7 }, st.global(inst.globals[1]).value);
+}
+
+test "instantiate globals with extended const arithmetic" {
+    // (module
+    //   (global i32 (i32.add (i32.const 20) (i32.const 22)))
+    //   (global i64 (i64.mul (i64.const 6) (i64.const 7))))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x11, 0x02, 0x7F, 0x00, 0x41, 0x14, 0x41,
+        0x16, 0x6A, 0x0B, 0x7E, 0x00, 0x42, 0x06, 0x42,
+        0x07, 0x7E, 0x0B,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(Value{ .i32 = 42 }, st.global(inst.globals[0]).value);
+    try testing.expectEqual(Value{ .i64 = 42 }, st.global(inst.globals[1]).value);
+}
+
+test "extended const arithmetic wraps and supports subtraction" {
+    // (module
+    //   (global i32 (i32.sub (i32.const 5) (i32.const 12)))
+    //   (global i64 (i64.sub (i64.const 5) (i64.const 12)))
+    //   (global i32 (i32.add (i32.const 2147483647) (i32.const 1)))
+    //   (global i64 (i64.mul (i64.const 4294967296) (i64.const 4294967296))))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x2D, 0x04, 0x7F, 0x00, 0x41, 0x05, 0x41,
+        0x0C, 0x6B, 0x0B, 0x7E, 0x00, 0x42, 0x05, 0x42,
+        0x0C, 0x7D, 0x0B, 0x7F, 0x00, 0x41, 0xFF, 0xFF,
+        0xFF, 0xFF, 0x07, 0x41, 0x01, 0x6A, 0x0B, 0x7E,
+        0x00, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x42,
+        0x80, 0x80, 0x80, 0x80, 0x10, 0x7E, 0x0B,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(Value{ .i32 = -7 }, st.global(inst.globals[0]).value);
+    try testing.expectEqual(Value{ .i64 = -7 }, st.global(inst.globals[1]).value);
+    try testing.expectEqual(Value{ .i32 = std.math.minInt(i32) }, st.global(inst.globals[2]).value);
+    try testing.expectEqual(Value{ .i64 = 0 }, st.global(inst.globals[3]).value);
 }
 
 test "instantiate global with typed reference ref.null" {

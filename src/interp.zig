@@ -51,6 +51,8 @@ pub const Error = error{
     UndefinedElement,
     /// call_indirect の実関数型が期待型と一致しない。
     IndirectCallTypeMismatch,
+    /// 参照が null であることを許さない操作（ref.as_non_null / call_ref 等）。
+    NullReference,
     /// SIMD の extract/replace の lane インデックスがレーン数を超えている。
     InvalidLaneIndex,
     /// ホスト関数インデックスがレジストリの範囲を超えている。
@@ -280,7 +282,7 @@ pub const Interpreter = struct {
                     if (idx >= elements.len) return error.UndefinedElement;
                     const callee = elements[@intCast(idx)] orelse return error.UndefinedElement;
 
-                    if (!self.store.func(callee).type.eql(expected)) return error.IndirectCallTypeMismatch;
+                    if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
 
                     const n = expected.params.len;
                     const call_args = try self.popArgs(a, n);
@@ -311,10 +313,28 @@ pub const Interpreter = struct {
                     if (idx >= elements.len) return error.UndefinedElement;
                     const callee = elements[@intCast(idx)] orelse return error.UndefinedElement;
 
-                    if (!self.store.func(callee).type.eql(expected)) return error.IndirectCallTypeMismatch;
+                    if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
 
                     const n = expected.params.len;
                     const call_args = try self.popArgs(a, n);
+                    if (try self.tailCall(a, callee, call_args)) return;
+                },
+                .call_ref => |type_idx| {
+                    const frame = &self.frames.items[self.frames.items.len - 1];
+                    const mod = self.modules[frame.module_idx];
+                    const expected = mod.funcType(type_idx) orelse return error.InvalidTypeIndex;
+                    const callee = try self.popFuncRef();
+                    if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
+                    const call_args = try self.popArgs(a, expected.params.len);
+                    try self.enterFunction(a, callee, call_args);
+                },
+                .return_call_ref => |type_idx| {
+                    const frame = &self.frames.items[self.frames.items.len - 1];
+                    const mod = self.modules[frame.module_idx];
+                    const expected = mod.funcType(type_idx) orelse return error.InvalidTypeIndex;
+                    const callee = try self.popFuncRef();
+                    if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
+                    const call_args = try self.popArgs(a, expected.params.len);
                     if (try self.tailCall(a, callee, call_args)) return;
                 },
 
@@ -359,6 +379,31 @@ pub const Interpreter = struct {
                     const inst = self.frames.items[self.frames.items.len - 1].inst;
                     if (fi >= inst.funcs.len) return error.InvalidFuncIndex;
                     try self.push(.{ .funcref = inst.funcs[fi] });
+                },
+                .ref_eq => {
+                    const b = self.stack.pop().?;
+                    const av = self.stack.pop().?;
+                    try self.push(.{ .i32 = if (refEq(av, b)) 1 else 0 });
+                },
+                .ref_as_non_null => {
+                    const v = self.stack.pop().?;
+                    if (isNullRef(v)) return error.NullReference;
+                    try self.push(v);
+                },
+                .br_on_null => |l| {
+                    const v = self.stack.pop().?;
+                    if (isNullRef(v)) {
+                        if (self.doBranch(l)) return;
+                    } else {
+                        try self.push(v);
+                    }
+                },
+                .br_on_non_null => |l| {
+                    const v = self.stack.pop().?;
+                    if (!isNullRef(v)) {
+                        try self.push(v);
+                        if (self.doBranch(l)) return;
+                    }
                 },
 
                 // table
@@ -993,6 +1038,52 @@ pub const Interpreter = struct {
         self.locals = parent.locals;
         self.pc = frame.ret_pc;
         return false;
+    }
+
+    /// 値スタック先頭の関数参照を取り出し、関数アドレスを返す。
+    /// null なら NullReference、funcref 以外なら型不一致。
+    fn popFuncRef(self: *Interpreter) Error!FuncAddr {
+        const v = self.stack.pop().?;
+        return switch (v) {
+            .funcref => |fa| fa orelse error.NullReference,
+            else => error.IndirectCallTypeMismatch,
+        };
+    }
+
+    /// callee の型が期待型のサブタイプか判定する。
+    /// wasm 関数の型はその定義モジュールの型空間で解釈する。
+    fn calleeSubtypeOf(self: *Interpreter, callee: FuncAddr, mod: *const Module, expected: FuncType) Error!bool {
+        const callee_type = self.store.func(callee).type;
+        const callee_types: []const module.SubType = switch (self.store.func(callee).code) {
+            .wasm => |w| if (w.module < self.modules.len) self.modules[w.module].types else mod.types,
+            .host => mod.types,
+        };
+        // 型インデックスは型空間ごとに意味が異なるため、浅い等価比較は
+        // 同じ型空間（同じモジュール型列）に属する場合にのみ使える。
+        if (callee_types.ptr == mod.types.ptr and callee_types.len == mod.types.len and callee_type.eql(expected)) return true;
+        return module.funcTypeSubtypeAcross(self.alloc, callee_types, callee_type, mod.types, expected);
+    }
+
+    fn isNullRef(v: Value) bool {
+        return switch (v) {
+            .funcref => |fa| fa == null,
+            .externref => |p| p == null,
+            else => false,
+        };
+    }
+
+    fn refEq(a: Value, b: Value) bool {
+        return switch (a) {
+            .funcref => |fa| switch (b) {
+                .funcref => |fb| fa == fb,
+                else => false,
+            },
+            .externref => |pa| switch (b) {
+                .externref => |pb| pa == pb,
+                else => false,
+            },
+            else => false,
+        };
     }
 
     /// 値スタックから n 個を「元の順序」で取り出す（引数取り出し用）。
@@ -3469,6 +3560,97 @@ test "ref.func pushes function reference" {
     try testing.expectEqual(Value{ .funcref = 0 }, r[0]);
 }
 
+test "ref.eq compares reference identity" {
+    // null == null → 1
+    {
+        const code = [_]u8{ 0xD0, 0x70, 0xD0, 0x70, 0xD3, 0x0B };
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    }
+    // same non-null ref → 1
+    {
+        const code = [_]u8{ 0xD2, 0x00, 0xD2, 0x00, 0xD3, 0x0B };
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    }
+    // null vs non-null → 0
+    {
+        const code = [_]u8{ 0xD0, 0x70, 0xD2, 0x00, 0xD3, 0x0B };
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 0 }, r[0]);
+    }
+}
+
+test "ref.as_non_null passes non-null and traps on null" {
+    {
+        const code = [_]u8{ 0xD2, 0x00, 0xD4, 0xD1, 0x0B }; // ref.func 0; ref.as_non_null; ref.is_null
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{});
+        try testing.expectEqual(Value{ .i32 = 0 }, r[0]);
+    }
+    {
+        const code = [_]u8{ 0xD0, 0x70, 0xD4, 0x0B }; // ref.null funcref; ref.as_non_null
+        var fx = try makeFixture(&.{}, &.{.funcref}, &.{}, &code);
+        defer fx.deinit();
+        try testing.expectError(error.NullReference, fx.interp.invoke(0, &.{}));
+    }
+}
+
+test "br_on_null branches on null and keeps non-null ref" {
+    // block (result i32)
+    //   i32.const 7; local.get 0; br_on_null 0; drop; drop; i32.const 9
+    // end
+    const code = [_]u8{ 0x02, 0x7F, 0x41, 0x07, 0x20, 0x00, 0xD5, 0x00, 0x1A, 0x1A, 0x41, 0x09, 0x0B, 0x0B };
+    {
+        var fx = try makeFixture(&.{.funcref}, &.{.i32}, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{.{ .funcref = null }});
+        try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+    }
+    {
+        var fx = try makeFixture(&.{.funcref}, &.{.i32}, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{.{ .funcref = 0 }});
+        try testing.expectEqual(Value{ .i32 = 9 }, r[0]);
+    }
+}
+
+test "br_on_non_null branches with non-null ref and falls through on null" {
+    // type 0: () -> (i32, funcref)（ブロック用）
+    // type 1: (funcref) -> (i32, funcref)（関数用）
+    // block (type 0)
+    //   i32.const 7; local.get 0; br_on_non_null 0; ref.null funcref
+    // end
+    const types = [_]module.FuncType{
+        .{ .params = &.{}, .results = &.{ .i32, .funcref } },
+        .{ .params = &.{.funcref}, .results = &.{ .i32, .funcref } },
+    };
+    const code = [_]u8{ 0x02, 0x00, 0x41, 0x07, 0x20, 0x00, 0xD6, 0x00, 0xD0, 0x70, 0x0B, 0x0B };
+    {
+        var fx = try makeFixtureTypes(&types, 1, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{.{ .funcref = 0 }});
+        try testing.expectEqual(@as(usize, 2), r.len);
+        try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+        try testing.expectEqual(Value{ .funcref = 0 }, r[1]);
+    }
+    {
+        var fx = try makeFixtureTypes(&types, 1, &.{}, &code);
+        defer fx.deinit();
+        const r = try fx.interp.invoke(0, &.{.{ .funcref = null }});
+        try testing.expectEqual(@as(usize, 2), r.len);
+        try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+        try testing.expectEqual(Value{ .funcref = null }, r[1]);
+    }
+}
+
 test "reference local defaults to null" {
     const locals = [_]module.LocalDecl{.{ .count = 1, .val_type = .funcref }};
     const code = [_]u8{ 0x20, 0x00, 0xD1, 0x0B }; // local.get 0; ref.is_null
@@ -3804,6 +3986,167 @@ test "return_call_indirect null element traps" {
     defer fx.deinit();
     // テーブル要素はデフォルトで null → UndefinedElement。
     try testing.expectError(error.UndefinedElement, fx.interp.invoke(fx.addrs[1], &.{}));
+}
+
+test "call_ref invokes typed function reference" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0xD2, 0x01, 0x14, 0x01, 0x0B } }, // i32.const 42; ref.func 1; call_ref 1
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } }, // local.get 0
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "call_ref null reference traps" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD0, 0x70, 0x14, 0x00, 0x0B } }, // ref.null funcref; call_ref 0
+    });
+    defer fx.deinit();
+    try testing.expectError(error.NullReference, fx.interp.invoke(fx.addrs[0], &.{}));
+}
+
+test "call_ref type mismatch traps" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD2, 0x01, 0x14, 0x00, 0x0B } }, // ref.func 1; call_ref 0
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } }, // type 1: (i32)->i32
+    });
+    defer fx.deinit();
+    try testing.expectError(error.IndirectCallTypeMismatch, fx.interp.invoke(fx.addrs[0], &.{}));
+}
+
+test "call_ref invalid type index traps" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD2, 0x00, 0x14, 0x05, 0x0B } }, // ref.func 0; call_ref 5
+    });
+    defer fx.deinit();
+    try testing.expectError(error.InvalidTypeIndex, fx.interp.invoke(fx.addrs[0], &.{}));
+}
+
+test "call_ref on non-function reference traps" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD0, 0x6F, 0x14, 0x00, 0x0B } }, // ref.null extern; call_ref 0
+    });
+    defer fx.deinit();
+    try testing.expectError(error.IndirectCallTypeMismatch, fx.interp.invoke(fx.addrs[0], &.{}));
+}
+
+test "return_call_ref invokes typed function reference" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x07, 0xD2, 0x01, 0x15, 0x01, 0x0B } }, // i32.const 7; ref.func 1; return_call_ref 1
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } },
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "return_call_ref returns to the original caller" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x10, 0x01, 0x0B } }, // call 1
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x09, 0xD2, 0x02, 0x15, 0x02, 0x0B } }, // i32.const 9; ref.func 2; return_call_ref 2
+        .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{ 0x20, 0x00, 0x0B } },
+    });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 9 }, r[0]);
+}
+
+test "return_call_ref null reference traps" {
+    var fx = try makeCallFixture(&.{
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD0, 0x70, 0x15, 0x00, 0x0B } }, // ref.null funcref; return_call_ref 0
+    });
+    defer fx.deinit();
+    try testing.expectError(error.NullReference, fx.interp.invoke(fx.addrs[0], &.{}));
+}
+
+test "call_indirect accepts callee subtype of expected type" {
+    const non_null_func: ValType = .{ .ref = .{ .nullable = false, .heap_type = .func } };
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.funcref}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x0B } }, // type 0: (funcref)->i32
+        .{ .params = &.{non_null_func}, .results = &.{.i32}, .code = &.{ 0x41, 0x00, 0x0B } }, // type 1: ((ref func))->i32
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD2, 0x00, 0x41, 0x00, 0x11, 0x01, 0x00, 0x0B } }, // ref.func 0; i32.const 0; call_indirect 1 0
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
+    const r = try fx.interp.invoke(fx.addrs[2], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "call_indirect rejects callee whose result is not subtype" {
+    const non_null_func: ValType = .{ .ref = .{ .nullable = false, .heap_type = .func } };
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{}, .results = &.{.funcref}, .code = &.{ 0xD0, 0x70, 0x0B } }, // type 0: ()->funcref
+        .{ .params = &.{}, .results = &.{non_null_func}, .code = &.{ 0x41, 0x00, 0x0B } }, // type 1: ()->(ref func)
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0x41, 0x00, 0x11, 0x01, 0x00, 0x41, 0x00, 0x0B } }, // i32.const 0; call_indirect 1 0; i32.const 0
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
+    try testing.expectError(error.IndirectCallTypeMismatch, fx.interp.invoke(fx.addrs[2], &.{}));
+}
+
+test "calleeSubtypeOf compares concrete type indices across module spaces" {
+    const fields_i32 = [_]module.FieldType{.{ .storage = .{ .val = .i32 }, .mutable = false }};
+    const fields_f64 = [_]module.FieldType{.{ .storage = .{ .val = .f64 }, .mutable = false }};
+    const params = [_]ValType{.{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 0 } } }};
+    const results = [_]ValType{.i32};
+    const fn_type = FuncType{ .params = &params, .results = &results };
+    const types_a = [_]module.SubType{
+        .{ .composite = .{ .struct_ = .{ .fields = &fields_i32 } } },
+        .{ .composite = .{ .func = fn_type } },
+    };
+    const types_b = [_]module.SubType{
+        .{ .composite = .{ .struct_ = .{ .fields = &fields_f64 } } },
+        .{ .composite = .{ .func = fn_type } },
+    };
+    const types_c = [_]module.SubType{
+        .{ .composite = .{ .struct_ = .{ .fields = &fields_i32 } } },
+        .{ .composite = .{ .func = fn_type } },
+    };
+    const base = Module{
+        .types = &.{},
+        .imports = &.{},
+        .funcs = &.{},
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = &.{},
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+    var mod_a = base;
+    mod_a.types = &types_a;
+    var mod_b = base;
+    mod_b.types = &types_b;
+    var mod_c = base;
+    mod_c.types = &types_c;
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    const callee_b = try st.allocateFunc(.{ .type = mod_b.funcType(1).?, .code = .{ .wasm = .{ .module = 1, .func = 0 } } });
+    const callee_c = try st.allocateFunc(.{ .type = mod_c.funcType(1).?, .code = .{ .wasm = .{ .module = 2, .func = 0 } } });
+    const mods = [_]*const Module{ &mod_a, &mod_b, &mod_c };
+    var interp = Interpreter.init(testing.allocator, &st, &mods, &.{}, &.{});
+    defer interp.deinit();
+
+    try testing.expect(!try interp.calleeSubtypeOf(callee_b, &mod_a, mod_a.funcType(1).?));
+    try testing.expect(try interp.calleeSubtypeOf(callee_c, &mod_a, mod_a.funcType(1).?));
+}
+
+test "return_call_indirect accepts callee subtype of expected type" {
+    const non_null_func: ValType = .{ .ref = .{ .nullable = false, .heap_type = .func } };
+    var fx = try makeTableFixture(&.{
+        .{ .params = &.{.funcref}, .results = &.{.i32}, .code = &.{ 0x41, 0x2A, 0x0B } }, // type 0
+        .{ .params = &.{non_null_func}, .results = &.{.i32}, .code = &.{ 0x41, 0x00, 0x0B } }, // type 1
+        .{ .params = &.{}, .results = &.{.i32}, .code = &.{ 0xD2, 0x00, 0x41, 0x00, 0x13, 0x01, 0x00, 0x0B } }, // ref.func 0; i32.const 0; return_call_indirect 1 0
+    }, 1);
+    defer fx.deinit();
+    fx.interp.store.table(fx.table_addr).elements.funcs[0] = fx.addrs[0];
+    const r = try fx.interp.invoke(fx.addrs[2], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
 }
 
 test "call_indirect type mismatch traps" {
@@ -5407,6 +5750,7 @@ const HostCallFixture = struct {
     arena: std.heap.ArenaAllocator,
     interp: Interpreter,
     addrs: []const FuncAddr, // 先頭 specs.len 個が wasm、末尾が host
+    host_funcs: []HostFunc,
 
     fn deinit(self: *HostCallFixture) void {
         self.interp.deinit();
@@ -5481,7 +5825,7 @@ fn makeHostCallFixture(
     const host_funcs = try a.alloc(HostFunc, 1);
     host_funcs[0] = .{ .type = host_type, .func = host_fn };
     const interp = Interpreter.init(testing.allocator, st, modules, instances, host_funcs);
-    return .{ .arena = arena, .interp = interp, .addrs = addrs };
+    return .{ .arena = arena, .interp = interp, .addrs = addrs, .host_funcs = host_funcs };
 }
 
 test "return_call to host function returns its result" {
@@ -5509,6 +5853,24 @@ test "return_call from nested frame to host returns to original caller" {
     defer fx.deinit();
     const r = try fx.interp.invoke(fx.addrs[0], &.{});
     try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "return_call_ref tail recursion does not grow the frame stack" {
+    var fx = try makeHostCallFixture(
+        &.{
+            .{ .params = &.{.i32}, .results = &.{.i32}, .code = &.{
+                0x20, 0x00, 0x45, 0x04, 0x7F, 0x10, 0x01, 0x05,
+                0x20, 0x00, 0x41, 0x01, 0x6B, 0xD2, 0x00, 0x15,
+                0x00, 0x0B, 0x0B,
+            } },
+        },
+        .{ .params = &.{}, .results = &.{.i32} },
+        recordFrameCount,
+    );
+    defer fx.deinit();
+    fx.host_funcs[0].userdata = @ptrCast(&fx.interp);
+    const r = try fx.interp.invoke(fx.addrs[0], &.{.{ .i32 = 50_000 }});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
 }
 
 test "host invoke reuses interpreter after wasm trap" {
