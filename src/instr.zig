@@ -30,6 +30,8 @@ pub const BlockType = union(enum) {
 pub const MemArg = struct {
     alignment: u32,
     offset: u64,
+    /// multi-memory: 対象メモリ番号。memidx フラグが無い場合は暗黙に 0。
+    mem_idx: u32 = 0,
 };
 
 /// br_table のラベル列 + デフォルトラベル。
@@ -76,6 +78,17 @@ pub const TableInit = struct {
 
 /// table.copy の即値（dst tableidx + src tableidx）。
 pub const TableCopy = struct {
+    dst: u32,
+    src: u32,
+};
+
+/// memory.fill の即値（memidx）。
+pub const MemoryFill = struct {
+    mem_idx: u32,
+};
+
+/// memory.copy の即値（dst memidx + src memidx）。
+pub const MemoryCopy = struct {
     dst: u32,
     src: u32,
 };
@@ -564,10 +577,10 @@ pub const Instruction = union(enum) {
     i64_store8: MemArg,
     i64_store16: MemArg,
     i64_store32: MemArg,
-    memory_size,
-    memory_grow,
-    memory_fill,
-    memory_copy,
+    memory_size: u32,
+    memory_grow: u32,
+    memory_fill: MemoryFill,
+    memory_copy: MemoryCopy,
     memory_init: MemoryInit,
     data_drop: u32,
     table_grow: u32,
@@ -817,7 +830,13 @@ fn readBlockType(r: *Reader) Error!BlockType {
 }
 
 fn readMemArg(r: *Reader) Error!MemArg {
-    return .{ .alignment = try r.readUleb32(), .offset = try r.readUleb64() };
+    const align_flags = try r.readUleb32();
+    // multi-memory: align の bit6 (0x40) は「メモリ番号あり」フラグ。
+    // 符号化順序は align → memidx → offset（memidx は offset より先）。
+    // 実効 align は下位 6 ビット。memidx は u32 LEB。
+    const mem_idx: u32 = if (align_flags & 0x40 != 0) try r.readUleb32() else 0;
+    const offset = try r.readUleb64();
+    return .{ .alignment = align_flags & 0x3F, .offset = offset, .mem_idx = mem_idx };
 }
 
 fn readF32(r: *Reader) Error!f32 {
@@ -908,14 +927,8 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0x3C => .{ .i64_store8 = try readMemArg(r) },
         0x3D => .{ .i64_store16 = try readMemArg(r) },
         0x3E => .{ .i64_store32 = try readMemArg(r) },
-        0x3F => blk: {
-            _ = try r.readByte(); // メモリインデックス（MVP では 0）
-            break :blk .memory_size;
-        },
-        0x40 => blk: {
-            _ = try r.readByte();
-            break :blk .memory_grow;
-        },
+        0x3F => .{ .memory_size = try r.readUleb32() },
+        0x40 => .{ .memory_grow = try r.readUleb32() },
 
         // constant
         0x41 => .{ .i32_const = try r.readSleb32() },
@@ -1083,15 +1096,8 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
                 0x07 => .i64_trunc_sat_f64_u,
                 0x08 => .{ .memory_init = .{ .data_idx = try r.readUleb32(), .mem_idx = try r.readUleb32() } },
                 0x09 => .{ .data_drop = try r.readUleb32() },
-                0x0A => c: { // memory.copy (dst memidx, src memidx)
-                    _ = try r.readUleb32();
-                    _ = try r.readUleb32();
-                    break :c .memory_copy;
-                },
-                0x0B => f: { // memory.fill (memidx)
-                    _ = try r.readUleb32();
-                    break :f .memory_fill;
-                },
+                0x0A => .{ .memory_copy = .{ .dst = try r.readUleb32(), .src = try r.readUleb32() } }, // memory.copy (dst memidx, src memidx)
+                0x0B => .{ .memory_fill = .{ .mem_idx = try r.readUleb32() } }, // memory.fill (memidx)
                 0x0C => .{ .table_init = .{ .elem_idx = try r.readUleb32(), .table_idx = try r.readUleb32() } },
                 0x0D => .{ .elem_drop = try r.readUleb32() },
                 0x0E => .{ .table_copy = .{ .dst = try r.readUleb32(), .src = try r.readUleb32() } },
@@ -1238,6 +1244,31 @@ test "decode memory load with memarg" {
     try testing.expectEqual(@as(usize, 2), insns.len);
     try testing.expectEqual(@as(u32, 2), insns[0].i32_load.alignment);
     try testing.expectEqual(@as(u64, 8), insns[0].i32_load.offset);
+    try testing.expectEqual(@as(u32, 0), insns[0].i32_load.mem_idx);
+}
+
+test "decode memory load with explicit memidx" {
+    // i32.load align=2 memidx=3 offset=8 — align フィールド bit6=1 (0x42)。
+    // 符号化順序は align(0x42) → memidx(0x03) → offset(0x08)。
+    const code = [_]u8{ 0x28, 0x42, 0x03, 0x08, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 2), insns.len);
+    try testing.expectEqual(@as(u32, 2), insns[0].i32_load.alignment);
+    try testing.expectEqual(@as(u64, 8), insns[0].i32_load.offset);
+    try testing.expectEqual(@as(u32, 3), insns[0].i32_load.mem_idx);
+}
+
+test "decode memory.size and memory.grow with memidx" {
+    // memory.size 2 ; memory.grow 1 ; end — memidx は常に u32 LEB。
+    const code = [_]u8{ 0x3F, 0x02, 0x40, 0x01, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 3), insns.len);
+    try testing.expectEqual(Instruction{ .memory_size = 2 }, insns[0]);
+    try testing.expectEqual(Instruction{ .memory_grow = 1 }, insns[1]);
 }
 
 test "decode bulk memory ops" {
@@ -1247,8 +1278,16 @@ test "decode bulk memory ops" {
     defer d.deinit();
     const insns = d.instructions;
     try testing.expectEqual(@as(usize, 3), insns.len);
-    try testing.expect(insns[0] == .memory_copy);
-    try testing.expect(insns[1] == .memory_fill);
+    try testing.expectEqual(Instruction{ .memory_copy = .{ .dst = 0, .src = 0 } }, insns[0]);
+    try testing.expectEqual(Instruction{ .memory_fill = .{ .mem_idx = 0 } }, insns[1]);
+}
+
+test "decode memory.copy retains distinct dst and src memidx" {
+    // memory.copy (dst 1, src 2) ; end
+    const code = [_]u8{ 0xFC, 0x0A, 0x01, 0x02, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(Instruction{ .memory_copy = .{ .dst = 1, .src = 2 } }, d.instructions[0]);
 }
 
 test "decode bulk memory segments and table copy" {
@@ -1375,7 +1414,7 @@ test "decode bulk memory memidx is uleb not byte" {
     defer d.deinit();
     const insns = d.instructions;
     try testing.expectEqual(@as(usize, 2), insns.len);
-    try testing.expect(insns[0] == .memory_fill);
+    try testing.expectEqual(Instruction{ .memory_fill = .{ .mem_idx = 0 } }, insns[0]);
 }
 
 test "decode br_table" {

@@ -481,16 +481,18 @@ pub const Interpreter = struct {
                 },
 
                 // memory size / grow
-                .memory_size => {
-                    const mem = try self.currentMemory();
+                .memory_size => |mi| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    const mem = self.store.mem(try memAddr(inst, mi));
                     const pages: u64 = mem.data.len / store.PAGE_SIZE;
                     try self.pushAddr(mem.type.limits.addr_type, pages);
                 },
-                .memory_grow => {
-                    const mem = try self.currentMemory();
+                .memory_grow => |mi| {
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    const mem_addr = try memAddr(inst, mi);
+                    const mem = self.store.mem(mem_addr);
                     const at = mem.type.limits.addr_type;
                     const delta = self.popAddrSigned(at);
-                    const mem_addr = try self.currentMemAddr();
                     const result: u64 = if (delta < 0)
                         std.math.maxInt(u64)
                     else if (try self.store.growMem(mem_addr, @intCast(delta))) |old_pages|
@@ -501,9 +503,10 @@ pub const Interpreter = struct {
                 },
 
                 // bulk memory
-                .memory_fill => {
+                .memory_fill => |mf| {
                     // スタック順: d, val, n（n が先頭）。val は常に i32（バイト値）。
-                    const mem = try self.currentMemory();
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    const mem = self.store.mem(try memAddr(inst, mf.mem_idx));
                     const at = mem.type.limits.addr_type;
                     const n = self.popAddr(at);
                     const val = self.popI32();
@@ -513,20 +516,25 @@ pub const Interpreter = struct {
                     if (end > data.len) return error.OutOfBoundsMemoryAccess;
                     @memset(data[@intCast(d)..][0..@intCast(n)], @truncate(@as(u32, @bitCast(val))));
                 },
-                .memory_copy => {
-                    // スタック順: d, s, n（n が先頭）。
-                    const mem = try self.currentMemory();
-                    const at = mem.type.limits.addr_type;
-                    const n = self.popAddr(at);
-                    const s = self.popAddr(at);
-                    const d = self.popAddr(at);
-                    const data = mem.data;
+                .memory_copy => |mc| {
+                    // スタック順: d, s, n（n が先頭）。d は dst、s は src のアドレス型。
+                    // 長さ n は min(dst 型, src 型)。
+                    const inst = self.frames.items[self.frames.items.len - 1].inst;
+                    const dst_mem = self.store.mem(try memAddr(inst, mc.dst));
+                    const src_mem = self.store.mem(try memAddr(inst, mc.src));
+                    const dst_at = dst_mem.type.limits.addr_type;
+                    const src_at = src_mem.type.limits.addr_type;
+                    const n = self.popAddr(minAddrType(dst_at, src_at));
+                    const s = self.popAddr(src_at);
+                    const d = self.popAddr(dst_at);
+                    const dst_data = dst_mem.data;
+                    const src_data = src_mem.data;
                     const end_d = std.math.add(u64, d, n) catch return error.OutOfBoundsMemoryAccess;
-                    if (end_d > data.len) return error.OutOfBoundsMemoryAccess;
+                    if (end_d > dst_data.len) return error.OutOfBoundsMemoryAccess;
                     const end_s = std.math.add(u64, s, n) catch return error.OutOfBoundsMemoryAccess;
-                    if (end_s > data.len) return error.OutOfBoundsMemoryAccess;
-                    // 重複領域も正しくコピー（memmove 相当）。
-                    @memmove(data[@intCast(d)..][0..@intCast(n)], data[@intCast(s)..][0..@intCast(n)]);
+                    if (end_s > src_data.len) return error.OutOfBoundsMemoryAccess;
+                    // 同一メモリの重複領域も正しくコピー（memmove 相当）。
+                    @memmove(dst_data[@intCast(d)..][0..@intCast(n)], src_data[@intCast(s)..][0..@intCast(n)]);
                 },
                 .memory_init => |mi| {
                     // スタック順: d, s, n（n が先頭）。d はメモリ先頭、s はセグメント先頭。
@@ -940,16 +948,11 @@ pub const Interpreter = struct {
         return args;
     }
 
-    /// 現在のフレームのインスタンスが持つメモリアドレス（MVP では暗黙に 0 番）。
-    fn currentMemAddr(self: *Interpreter) Error!store.MemAddr {
-        const inst = self.frames.items[self.frames.items.len - 1].inst;
-        if (inst.mems.len == 0) return error.NoMemory;
-        return inst.mems[0];
-    }
-
-    /// 現在のフレームのインスタンスが持つメモリ（MVP では暗黙に 0 番）。
-    fn currentMemory(self: *Interpreter) Error!*store.MemInst {
-        return self.store.mem(try self.currentMemAddr());
+    /// 現在のフレームのインスタンスが持つメモリアドレス（memidx 指定）。
+    /// memidx が範囲外なら InvalidMemoryIndex（mems が空でも同様）。
+    fn memAddr(inst: *const Instance, mem_idx: u32) Error!store.MemAddr {
+        if (mem_idx >= inst.mems.len) return error.InvalidMemoryIndex;
+        return inst.mems[mem_idx];
     }
 
     /// 現在のフレームのインスタンスが持つ線形メモリ（MVP では暗黙に 0 番）。
@@ -963,7 +966,8 @@ pub const Interpreter = struct {
 
     /// load 用: アドレスを pop し、境界チェック済みの W バイトを返す。
     fn loadSlice(self: *Interpreter, mem_arg: MemArg, comptime W: usize) Error![]const u8 {
-        const mem = try self.currentMemory();
+        const inst = self.frames.items[self.frames.items.len - 1].inst;
+        const mem = self.store.mem(try memAddr(inst, mem_arg.mem_idx));
         const base = self.popAddr(mem.type.limits.addr_type);
         const ea = std.math.add(u64, base, mem_arg.offset) catch return error.OutOfBoundsMemoryAccess;
         const data = mem.data;
@@ -975,7 +979,8 @@ pub const Interpreter = struct {
     /// store 用: アドレスを pop し、境界チェック済みの W バイトの書き込み先を返す。
     /// 値（スタック先頭）は呼び出し側で先に pop する前提。
     fn storeSlice(self: *Interpreter, mem_arg: MemArg, comptime W: usize) Error![]u8 {
-        const mem = try self.currentMemory();
+        const inst = self.frames.items[self.frames.items.len - 1].inst;
+        const mem = self.store.mem(try memAddr(inst, mem_arg.mem_idx));
         const base = self.popAddr(mem.type.limits.addr_type);
         const ea = std.math.add(u64, base, mem_arg.offset) catch return error.OutOfBoundsMemoryAccess;
         const data = mem.data;
@@ -1049,6 +1054,12 @@ pub const Interpreter = struct {
     }
     fn popF64(self: *Interpreter) f64 {
         return self.stack.pop().?.f64;
+    }
+
+    /// 2 つのアドレス型の小さい方（memory.copy の length 引数の型）。
+    /// i32 < i64 なので、両方 i64 のときのみ i64、それ以外は i32。
+    fn minAddrType(a: module.AddrType, b: module.AddrType) module.AddrType {
+        return if (a == .i64 and b == .i64) .i64 else .i32;
     }
     fn popV128(self: *Interpreter) [16]u8 {
         return self.stack.pop().?.v128;
@@ -2892,6 +2903,90 @@ fn makeMemFixture(
 
 const noMax = module.Limits{ .min = 1, .max = null };
 
+const MultiMemFixture = struct {
+    arena: std.heap.ArenaAllocator,
+    store: *Store,
+    interp: Interpreter,
+    mem_addr_0: store.MemAddr,
+    mem_addr_1: store.MemAddr,
+
+    fn deinit(self: *MultiMemFixture) void {
+        self.interp.deinit();
+        self.store.deinit();
+        testing.allocator.destroy(self.store);
+        self.arena.deinit();
+    }
+};
+
+fn makeMultiMemFixture(
+    comptime params: []const ValType,
+    comptime results: []const ValType,
+    code: []const u8,
+    mem_type_0: module.MemType,
+    mem_type_1: module.MemType,
+) !MultiMemFixture {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const st = try testing.allocator.create(Store);
+    errdefer testing.allocator.destroy(st);
+    st.* = Store.init(testing.allocator);
+
+    const mem_addr_0 = try st.allocateMem(mem_type_0);
+    const mem_addr_1 = try st.allocateMem(mem_type_1);
+
+    const ft = module.FuncType{ .params = params, .results = results };
+    const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+
+    const types = try a.alloc(module.FuncType, 1);
+    types[0] = ft;
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = &.{}, .code = try a.dupe(u8, code) };
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const inst = try a.create(Instance);
+    const ifuncs = try a.alloc(FuncAddr, 1);
+    ifuncs[0] = func_addr;
+    const imems = try a.alloc(store.MemAddr, 2);
+    imems[0] = mem_addr_0;
+    imems[1] = mem_addr_1;
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = imems,
+        .globals = &.{},
+        .tables = &.{},
+        .data = &.{},
+        .elems = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
+    return .{ .arena = arena, .store = st, .interp = interp, .mem_addr_0 = mem_addr_0, .mem_addr_1 = mem_addr_1 };
+}
+
 test "global.get reads global value" {
     // global 0 = i32 42 (immutable); global.get 0
     var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x23, 0x00, 0x0B }, .{ .limits = noMax }, &.{
@@ -3096,6 +3191,156 @@ test "memory64 grow huge delta returns -1 instead of overflowing" {
     defer fx.deinit();
     const r = try fx.interp.invoke(0, &.{});
     try testing.expectEqual(Value{ .i64 = -1 }, r[0]);
+}
+
+test "i32 store and load use distinct memories via memidx" {
+    // i32.const 0; i32.const 42; i32.store memidx=1; i32.const 0; i32.load memidx=0
+    // mem 0 は未変更（0）、mem 1 に 42 が書き込まれる。
+    var fx = try makeMultiMemFixture(&.{}, &.{.i32}, &.{
+        0x41, 0x00, 0x41, 0x2A, 0x36, 0x42, 0x01, 0x00,
+        0x41, 0x00, 0x28, 0x02, 0x00, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 0 }, r[0]);
+    try testing.expectEqual(@as(u8, 42), fx.store.mem(fx.mem_addr_1).data[0]);
+    try testing.expectEqual(@as(u8, 0), fx.store.mem(fx.mem_addr_0).data[0]);
+}
+
+test "memory.size with memidx returns mem 1 page count" {
+    // memory.size 1 — mem 1 は 2 ページ。
+    var fx = try makeMultiMemFixture(&.{}, &.{.i32}, &.{ 0x3F, 0x01, 0x0B }, .{ .limits = noMax }, .{ .limits = .{ .min = 2, .max = null } });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 2 }, r[0]);
+}
+
+test "memory.grow with memidx grows mem 1 only" {
+    // i32.const 1; memory.grow 1 — mem 1 を 1 ページ増やし旧サイズ 1 を返す。
+    var fx = try makeMultiMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x01, 0x40, 0x01, 0x0B }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    try testing.expectEqual(@as(usize, store.PAGE_SIZE), fx.store.mem(fx.mem_addr_0).data.len);
+    try testing.expectEqual(@as(usize, 2 * store.PAGE_SIZE), fx.store.mem(fx.mem_addr_1).data.len);
+}
+
+test "memory.fill with memidx fills mem 1 only" {
+    // i32.const 0; i32.const 42; i32.const 4; memory.fill 1
+    var fx = try makeMultiMemFixture(&.{}, &.{}, &.{
+        0x41, 0x00, 0x41, 0x2A, 0x41, 0x04, 0xFC, 0x0B, 0x01, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 42, 42, 42, 42 }, fx.store.mem(fx.mem_addr_1).data[0..4]);
+    try testing.expectEqual(@as(u8, 0), fx.store.mem(fx.mem_addr_0).data[0]);
+}
+
+test "memory.copy copies between distinct memories" {
+    // mem 1 data[0..3] = {1,2,3}; i32.const 0; i32.const 0; i32.const 3; memory.copy 0 1
+    var fx = try makeMultiMemFixture(&.{}, &.{}, &.{
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x03, 0xFC, 0x0A, 0x00, 0x01, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    const src = fx.store.mem(fx.mem_addr_1).data;
+    const initial = [_]u8{ 1, 2, 3 };
+    @memcpy(src[0..3], &initial);
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, fx.store.mem(fx.mem_addr_0).data[0..3]);
+}
+
+test "memory.copy mixed addr types uses min for length" {
+    // mem 0 (memory32) へ mem 1 (memory64) から 3 バイトコピー。
+    // スタック: d=i32.const 0, s=i64.const 0, n=i32.const 3, memory.copy 0 1。
+    var fx = try makeMultiMemFixture(&.{}, &.{}, &.{
+        0x41, 0x00, 0x42, 0x00, 0x41, 0x03, 0xFC, 0x0A, 0x00, 0x01, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax64 });
+    defer fx.deinit();
+    const src = fx.store.mem(fx.mem_addr_1).data;
+    const initial = [_]u8{ 1, 2, 3 };
+    @memcpy(src[0..3], &initial);
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, fx.store.mem(fx.mem_addr_0).data[0..3]);
+}
+
+test "load with out-of-range memidx traps InvalidMemoryIndex" {
+    // i32.const 0; i32.load memidx=5 — mem は 2 個のみなので範囲外。
+    var fx = try makeMultiMemFixture(&.{}, &.{.i32}, &.{
+        0x41, 0x00, 0x28, 0x42, 0x05, 0x00, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    try testing.expectError(error.InvalidMemoryIndex, fx.interp.invoke(0, &.{}));
+}
+
+test "memory.size with out-of-range memidx traps InvalidMemoryIndex" {
+    // memory.size 5 — mem は 2 個のみなので範囲外。
+    var fx = try makeMultiMemFixture(&.{}, &.{.i32}, &.{ 0x3F, 0x05, 0x0B }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    try testing.expectError(error.InvalidMemoryIndex, fx.interp.invoke(0, &.{}));
+}
+
+test "memory.grow with out-of-range memidx traps InvalidMemoryIndex" {
+    // i32.const 1; memory.grow 5 — mem は 2 個のみなので範囲外。
+    var fx = try makeMultiMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x01, 0x40, 0x05, 0x0B }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    try testing.expectError(error.InvalidMemoryIndex, fx.interp.invoke(0, &.{}));
+}
+
+test "memory.fill with out-of-range memidx traps InvalidMemoryIndex" {
+    // i32.const 0; i32.const 0; i32.const 1; memory.fill 5
+    var fx = try makeMultiMemFixture(&.{}, &.{}, &.{
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0B, 0x05, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    try testing.expectError(error.InvalidMemoryIndex, fx.interp.invoke(0, &.{}));
+}
+
+test "memory.copy with out-of-range dst memidx traps InvalidMemoryIndex" {
+    // i32.const 0; i32.const 0; i32.const 1; memory.copy 5 0
+    var fx = try makeMultiMemFixture(&.{}, &.{}, &.{
+        0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0A, 0x05, 0x00, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    try testing.expectError(error.InvalidMemoryIndex, fx.interp.invoke(0, &.{}));
+}
+
+test "memory.copy handles overlapping regions within one memory" {
+    // mem 0 data[0..8] = {1..8}; offset 0 → offset 2 へ 4 バイト（前方向 memmove）。
+    // 結果は {1,2,1,2,3,4,7,8}。
+    var fx = try makeMultiMemFixture(&.{}, &.{}, &.{
+        0x41, 0x02, 0x41, 0x00, 0x41, 0x04, 0xFC, 0x0A, 0x00, 0x00, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    const data = fx.store.mem(fx.mem_addr_0).data;
+    const initial = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    @memcpy(data[0..8], &initial);
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 1, 2, 3, 4, 7, 8 }, fx.store.mem(fx.mem_addr_0).data[0..8]);
+}
+
+test "memory.copy with both i64 uses i64 length" {
+    // mem 0 も mem 1 も memory64。d=i64.const 0, s=i64.const 0, n=i64.const 3, memory.copy 0 1。
+    var fx = try makeMultiMemFixture(&.{}, &.{}, &.{
+        0x42, 0x00, 0x42, 0x00, 0x42, 0x03, 0xFC, 0x0A, 0x00, 0x01, 0x0B,
+    }, .{ .limits = noMax64 }, .{ .limits = noMax64 });
+    defer fx.deinit();
+    const src = fx.store.mem(fx.mem_addr_1).data;
+    const initial = [_]u8{ 1, 2, 3 };
+    @memcpy(src[0..3], &initial);
+    _ = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, fx.store.mem(fx.mem_addr_0).data[0..3]);
+}
+
+test "v128.load with memidx reads from second memory" {
+    // i32.const 0; v128.load memidx=1 align=4 offset=0
+    var fx = try makeMultiMemFixture(&.{}, &.{.v128}, &.{
+        0x41, 0x00, 0xFD, 0x00, 0x44, 0x01, 0x00, 0x0B,
+    }, .{ .limits = noMax }, .{ .limits = noMax });
+    defer fx.deinit();
+    const data = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    @memcpy(fx.store.mem(fx.mem_addr_1).data[0..16], &data);
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqualSlices(u8, &data, &r[0].v128);
 }
 
 test "ref.null funcref and ref.is_null" {
