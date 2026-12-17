@@ -84,7 +84,10 @@ pub const HostFunc = struct {
 const Control = struct {
     kind: enum { func, block, loop, if_ },
     /// エントリ時点の値スタック高さ（分岐時の巻き戻しに使う）。
+    /// パラメータの下の高さを指す（パラメータはこの上に積まれる）。
     stack_base: usize,
+    /// ブロックのパラメータ個数（loop ラベルへの分岐時に保持される）。
+    param_arity: usize,
     /// ブロック結果の個数（MVP では 0 か 1）。
     result_arity: usize,
     /// loop はループ先頭、block/if は end の直後、func は未使用。
@@ -207,8 +210,11 @@ pub const Interpreter = struct {
                         .func => {
                             if (self.leaveFunction()) return;
                         },
-                        .loop => self.pc = c.cont_pc,
-                        .block, .if_ => {},
+                        // フォールスルー: パラメータを破棄し、結果のみ残す。
+                        // loop はここで抜ける（br のみが cont_pc へ戻る）。
+                        .loop, .block, .if_ => {
+                            self.stack.items.len = c.stack_base + c.result_arity;
+                        },
                     }
                 },
                 .br => |l| {
@@ -606,16 +612,33 @@ pub const Interpreter = struct {
     // ---- ヘルパー ----
 
     fn pushControl(self: *Interpreter, kind: @FieldType(Control, "kind"), bt: BlockType, cont_pc: usize, end_pc: usize) Error!void {
-        const arity = blockArity(bt);
+        const sig = try self.blockSignature(bt);
         try self.controls.append(self.alloc, .{
             .kind = kind,
-            // MVP のブロックは入力を持たない。エントリ時点の値スタック高さが
-            // 分岐時の「接頭部」（ブロック外側の値）になる。
-            .stack_base = self.stack.items.len,
-            .result_arity = arity,
+            // ブロックのパラメータはエントリ時点で既に値スタックに積まれている。
+            // stack_base はパラメータの下（ブロック外側の値）を指す。
+            .stack_base = self.stack.items.len - sig.params,
+            .param_arity = sig.params,
+            .result_arity = sig.results,
             .cont_pc = cont_pc,
             .end_pc = end_pc,
         });
+    }
+
+    /// ブロック型を (param 数, result 数) に解決する。type index は現在フレームの
+    /// モジュールの型空間から実行時に引く（案 A）。
+    fn blockSignature(self: *Interpreter, bt: BlockType) Error!struct { params: usize, results: usize } {
+        return switch (bt) {
+            .empty => .{ .params = 0, .results = 0 },
+            .value => .{ .params = 0, .results = 1 },
+            .type_idx => |ti| blk: {
+                const frame = self.frames.items[self.frames.items.len - 1];
+                const mod = self.modules[frame.module_idx];
+                if (ti >= mod.types.len) return error.InvalidTypeIndex;
+                const ft = mod.types[ti];
+                break :blk .{ .params = ft.params.len, .results = ft.results.len };
+            },
+        };
     }
 
     /// 関数を呼び出しフレームに積む。引数は既に値スタックから取り除かれて
@@ -660,6 +683,7 @@ pub const Interpreter = struct {
         try self.controls.append(self.alloc, .{
             .kind = .func,
             .stack_base = self.stack.items.len,
+            .param_arity = 0,
             .result_arity = result_arity,
             .cont_pc = code.len,
             .end_pc = 0,
@@ -742,7 +766,10 @@ pub const Interpreter = struct {
     fn branch(self: *Interpreter, depth: u32) bool {
         const target_idx = self.controls.items.len - 1 - depth;
         const target = self.controls.items[target_idx];
-        self.stack.items.len = target.stack_base + target.result_arity;
+        // loop ラベルへの分岐はパラメータを保持（継続）、それ以外（block/if/func）は
+        // 結果のみ残す（パラメータは破棄）。
+        const keep = if (target.kind == .loop) target.param_arity else target.result_arity;
+        self.stack.items.len = target.stack_base + keep;
         if (target.kind == .loop) {
             self.controls.items.len = target_idx + 1;
             self.pc = target.cont_pc;
@@ -989,13 +1016,6 @@ pub const Interpreter = struct {
 
 // ---- 自由関数 ----
 
-fn blockArity(bt: BlockType) usize {
-    return switch (bt) {
-        .empty => 0,
-        .value => 1,
-    };
-}
-
 fn zeroValue(t: ValType) Value {
     return switch (t) {
         .i32 => .{ .i32 = 0 },
@@ -1131,11 +1151,18 @@ const Fixture = struct {
 };
 
 fn makeFixture(comptime params: []const ValType, comptime results: []const ValType, locals: []const module.LocalDecl, code: []const u8) !Fixture {
+    const types = [_]module.FuncType{.{ .params = params, .results = results }};
+    return makeFixtureTypes(&types, 0, locals, code);
+}
+
+/// 複数の関数型を持つ fixture（多値ブロックの type index テスト用）。
+/// types は型セクション全体、func_type_idx は呼び出す関数の型 index。
+fn makeFixtureTypes(comptime types: []const module.FuncType, comptime func_type_idx: usize, locals: []const module.LocalDecl, code: []const u8) !Fixture {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const ft = module.FuncType{ .params = params, .results = results };
+    const ft = types[func_type_idx];
 
     const st = try a.create(Store);
     st.* = Store.init(a);
@@ -1144,16 +1171,16 @@ fn makeFixture(comptime params: []const ValType, comptime results: []const ValTy
     // Module の各スライスとバッキング配列はすべて arena に確保し、
     // makeFixture が返った後も有効なままにする（スタックローカルの
     // `&.{}` リテラルはダングリングになるため）。
-    const types = try a.alloc(module.FuncType, 1);
-    types[0] = ft;
+    const types_arr = try a.alloc(module.FuncType, types.len);
+    for (types, 0..) |t, i| types_arr[i] = t;
     const funcs = try a.alloc(u32, 1);
-    funcs[0] = 0;
+    funcs[0] = @intCast(func_type_idx);
     const bodies = try a.alloc(FunctionBody, 1);
     bodies[0] = .{ .locals = locals, .code = code };
 
     const m = try a.create(Module);
     m.* = .{
-        .types = types,
+        .types = types_arr,
         .imports = &.{},
         .funcs = funcs,
         .tables = &.{},
@@ -1217,8 +1244,8 @@ test "locals get and set" {
 
 test "if else" {
     // (func (param i32) (result i32)
-    //   local.get 0 ; if (empty) i32.const 1 else i32.const 2 end)
-    const code = [_]u8{ 0x20, 0x00, 0x04, 0x40, 0x41, 0x01, 0x05, 0x41, 0x02, 0x0B, 0x0B };
+    //   local.get 0 ; if (result i32) i32.const 1 else i32.const 2 end)
+    const code = [_]u8{ 0x20, 0x00, 0x04, 0x7F, 0x41, 0x01, 0x05, 0x41, 0x02, 0x0B, 0x0B };
     var fx = try makeFixture(&.{.i32}, &.{.i32}, &.{}, &code);
     defer fx.deinit();
     const t = try fx.interp.invoke(0, &.{.{ .i32 = 1 }});
@@ -1264,6 +1291,149 @@ test "branch out of block" {
     const r = try fx.interp.invoke(0, &.{});
     try testing.expectEqual(@as(usize, 1), r.len);
     try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "multi-value function return" {
+    // (func (result i32 i32) i32.const 1 i32.const 2)
+    const code = [_]u8{ 0x41, 0x01, 0x41, 0x02, 0x0B };
+    var fx = try makeFixture(&.{}, &.{ .i32, .i32 }, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 2), r.len);
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    try testing.expectEqual(Value{ .i32 = 2 }, r[1]);
+}
+
+test "block returns multiple results via type index" {
+    // type 0: [] -> [i32 i32] (関数型)、type 1: [] -> [i32 i32] (ブロック型)。
+    const types = [_]module.FuncType{
+        .{ .params = &.{}, .results = &.{ .i32, .i32 } },
+        .{ .params = &.{}, .results = &.{ .i32, .i32 } },
+    };
+    // block (type 1) ; i32.const 1 ; i32.const 2 ; end ; end
+    const code = [_]u8{ 0x02, 0x01, 0x41, 0x01, 0x41, 0x02, 0x0B, 0x0B };
+    var fx = try makeFixtureTypes(&types, 0, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 2), r.len);
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+    try testing.expectEqual(Value{ .i32 = 2 }, r[1]);
+}
+
+test "block with params produces result" {
+    // type 0: [] -> [i32] (関数型)、type 1: [i32 i32] -> [i32] (ブロック型)。
+    const types = [_]module.FuncType{
+        .{ .params = &.{}, .results = &.{.i32} },
+        .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} },
+    };
+    // i32.const 10 ; i32.const 20 ; block (type 1) ; i32.add ; end ; end
+    // i32.add がパラメータ 10, 20 を消費して結果 30 を残す。
+    const code = [_]u8{ 0x41, 0x0A, 0x41, 0x14, 0x02, 0x01, 0x6A, 0x0B, 0x0B };
+    var fx = try makeFixtureTypes(&types, 0, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 1), r.len);
+    try testing.expectEqual(Value{ .i32 = 30 }, r[0]);
+}
+
+test "br to block keeps result not params" {
+    // type 0: [] -> [i32] (関数型)、type 1: [i32 i32] -> [i32] (ブロック型)。
+    const types = [_]module.FuncType{
+        .{ .params = &.{}, .results = &.{.i32} },
+        .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} },
+    };
+    // i32.const 10 ; i32.const 20 ; block (type 1) ; i32.add ; br 0 ; i32.const 99 ; end ; end
+    // i32.add → 30。br 0 は結果 1 個だけ残し（パラメータは既に消費済み）、i32.const 99 は実行されない。
+    const code = [_]u8{ 0x41, 0x0A, 0x41, 0x14, 0x02, 0x01, 0x6A, 0x0C, 0x00, 0x41, 0x63, 0x0B, 0x0B };
+    var fx = try makeFixtureTypes(&types, 0, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 1), r.len);
+    try testing.expectEqual(Value{ .i32 = 30 }, r[0]);
+}
+
+test "if with type index params and results" {
+    // type 0: [i32] -> [i32] (関数型)、type 1: [i32] -> [i32] (if 型)。
+    const types = [_]module.FuncType{
+        .{ .params = &.{.i32}, .results = &.{.i32} },
+        .{ .params = &.{.i32}, .results = &.{.i32} },
+    };
+    // (func (param i32) (result i32)
+    //   local.get 0 ; local.get 0          ;; ブロックパラメータと条件
+    //   if (type 1) i32.const 1 ; i32.add else i32.const 1 ; i32.sub end)
+    const code = [_]u8{ 0x20, 0x00, 0x20, 0x00, 0x04, 0x01, 0x41, 0x01, 0x6A, 0x05, 0x41, 0x01, 0x6B, 0x0B, 0x0B };
+    var fx = try makeFixtureTypes(&types, 0, &.{}, &code);
+    defer fx.deinit();
+    // 条件が真（非 0）: x + 1。
+    const t = try fx.interp.invoke(0, &.{.{ .i32 = 41 }});
+    try testing.expectEqual(@as(usize, 1), t.len);
+    try testing.expectEqual(Value{ .i32 = 42 }, t[0]);
+    // 条件が偽（0）: x - 1。
+    const f = try fx.interp.invoke(0, &.{.{ .i32 = 0 }});
+    try testing.expectEqual(@as(usize, 1), f.len);
+    try testing.expectEqual(Value{ .i32 = -1 }, f[0]);
+}
+
+test "loop end falls through" {
+    // type 0: [] -> [i32] (関数型)、type 1: [] -> [i32] (loop 型)。
+    const types = [_]module.FuncType{
+        .{ .params = &.{}, .results = &.{.i32} },
+        .{ .params = &.{}, .results = &.{.i32} },
+    };
+    // loop (type 1) ; i32.const 7 ; end ; end — end でループ先頭へ戻らず抜ける。
+    const code = [_]u8{ 0x03, 0x01, 0x41, 0x07, 0x0B, 0x0B };
+    var fx = try makeFixtureTypes(&types, 0, &.{}, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 1), r.len);
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "br to loop keeps params and end returns result" {
+    // type 0: [] -> [i32] (関数型)、type 1: [i32 i32] -> [i32] (loop: 2 パラメータ、1 結果)。
+    // パラメータ (acc, n) を毎回 1 ずつ増やし、n+1 < 3 の間 br 0 で継続。
+    // br はパラメータ 2 個を保持し、end のフォールスルーは結果 1 個のみ残す。
+    const types = [_]module.FuncType{
+        .{ .params = &.{}, .results = &.{.i32} },
+        .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} },
+    };
+    const locals = [_]module.LocalDecl{.{ .count = 2, .val_type = .i32 }};
+    // (func (result i32) (local i32 i32)
+    //   i32.const 0 ; i32.const 0
+    //   loop (type 1)
+    //     local.set 1 ; local.set 0
+    //     local.get 0 ; i32.const 1 ; i32.add ; local.tee 0
+    //     local.get 1 ; i32.const 1 ; i32.add ; local.tee 1
+    //     local.get 1 ; i32.const 3 ; i32.lt_s ; br_if 0
+    //   end)
+    const code = [_]u8{
+        0x41, 0x00, 0x41, 0x00,
+        0x03, 0x01, 0x21, 0x01,
+        0x21, 0x00, 0x20, 0x00,
+        0x41, 0x01, 0x6A, 0x22,
+        0x00, 0x20, 0x01, 0x41,
+        0x01, 0x6A, 0x22, 0x01,
+        0x20, 0x01, 0x41, 0x03,
+        0x48, 0x0D, 0x00, 0x0B,
+        0x0B,
+    };
+    var fx = try makeFixtureTypes(&types, 0, &locals, &code);
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(@as(usize, 1), r.len);
+    try testing.expectEqual(Value{ .i32 = 3 }, r[0]);
+}
+
+test "block type index out of range" {
+    // type 0 のみで type 1 は存在しない。block (type 1) は範囲外。
+    const types = [_]module.FuncType{
+        .{ .params = &.{}, .results = &.{.i32} },
+    };
+    // block (type 1) ; end ; end
+    const code = [_]u8{ 0x02, 0x01, 0x0B, 0x0B };
+    var fx = try makeFixtureTypes(&types, 0, &.{}, &code);
+    defer fx.deinit();
+    try testing.expectError(error.InvalidTypeIndex, fx.interp.invoke(0, &.{}));
 }
 
 test "unreachable traps" {

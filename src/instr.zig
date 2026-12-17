@@ -14,11 +14,13 @@ pub const Error = error{
     InvalidValueType,
 } || reader.Error || std.mem.Allocator.Error;
 
-/// block / loop / if のブロック型。MVP では空（0x40）か単一の値型のみ。
-/// 多値ブロック（type index, s33）は後回し。
+/// block / loop / if のブロック型。MVP では空（0x40）か単一の値型、
+/// 多値ブロックでは type index（s33）。
 pub const BlockType = union(enum) {
     empty,
     value: ValType,
+    /// type index 形式のブロック型（多値。params と results を FuncType で持つ）。
+    type_idx: u32,
 };
 
 /// メモリ load/store の即値（アラインメント + オフセット）。
@@ -339,13 +341,19 @@ pub fn decode(alloc: std.mem.Allocator, code: []const u8) Error![]Instruction {
 }
 
 fn readBlockType(r: *Reader) Error!BlockType {
-    const b = try r.readByte();
-    if (b == 0x40) return .empty;
-    if (b == 0x7F or b == 0x7E or b == 0x7D or b == 0x7C) {
-        return .{ .value = try ValType.fromByte(b) };
+    const b = try r.peekByte();
+    if (b == 0x40) {
+        _ = try r.readByte();
+        return .empty;
     }
-    // それ以外は s33 の type index（多値ブロック）→ 後回し
-    return error.UnsupportedBlockType;
+    if (b == 0x7F or b == 0x7E or b == 0x7D or b == 0x7C) {
+        return .{ .value = try ValType.fromByte(try r.readByte()) };
+    }
+    // それ以外は s33 の type index（多値ブロック）。先頭バイトも含めて LEB として読む。
+    // 負値は 2.0 コアでは無効。
+    const ti = try r.readSleb33();
+    if (ti < 0) return error.UnsupportedBlockType;
+    return .{ .type_idx = @intCast(ti) };
 }
 
 fn readMemArg(r: *Reader) Error!MemArg {
@@ -646,6 +654,30 @@ test "decode block resolves matching end" {
     try testing.expectEqual(BlockType.empty, insns[0].block.block_type);
     try testing.expectEqual(@as(u32, 2), insns[0].block.end);
     try testing.expectEqual(Instruction.end, insns[3]);
+}
+
+test "decode block with type index" {
+    // block (type 0) ; end ; end — type index 0 は s33 の 0x00。
+    const code = [_]u8{ 0x02, 0x00, 0x0B, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const insns = d.instructions;
+    try testing.expectEqual(@as(usize, 3), insns.len);
+    try testing.expectEqual(BlockType{ .type_idx = 0 }, insns[0].block.block_type);
+}
+
+test "decode block with multi-byte type index" {
+    // block (type 300) ; end ; end — s33 の 300 = 0xAC 0x02。
+    const code = [_]u8{ 0x02, 0xAC, 0x02, 0x0B, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(BlockType{ .type_idx = 300 }, d.instructions[0].block.block_type);
+}
+
+test "decode rejects negative block type index" {
+    // block (type -6) — s33 の -6 = 0x7A。負値は 2.0 コアでは無効。
+    const code = [_]u8{ 0x02, 0x7A, 0x0B, 0x0B };
+    try testing.expectError(error.UnsupportedBlockType, decodeWith(&code));
 }
 
 test "decode if with else resolves both targets" {

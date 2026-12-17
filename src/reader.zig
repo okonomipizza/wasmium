@@ -33,6 +33,12 @@ pub const Reader = struct {
         return b;
     }
 
+    /// 次に読まれるバイトを消費せずに返す。
+    pub fn peekByte(self: *const Reader) Error!u8 {
+        if (self.pos >= self.data.len) return Error.UnexpectedEnd;
+        return self.data[self.pos];
+    }
+
     pub fn readBytes(self: *Reader, n: usize) Error![]const u8 {
         if (self.remaining() < n) return Error.UnexpectedEnd;
         const s = self.data[self.pos .. self.pos + n];
@@ -60,6 +66,12 @@ pub const Reader = struct {
 
     pub fn readSleb64(self: *Reader) Error!i64 {
         return readSleb(self, i64);
+    }
+
+    /// signed 33-bit LEB128（block type の type index 用、s33）。
+    /// 値は 33 ビット符号付きとして符号拡張して i64 で返す。
+    pub fn readSleb33(self: *Reader) Error!i64 {
+        return readSleb33Impl(self);
     }
 };
 
@@ -131,6 +143,44 @@ fn readSleb(self: *Reader, comptime T: type) Error!T {
     return @bitCast(result);
 }
 
+/// signed 33-bit LEB128。i32/i64 と符号拡張境界（33 ビット）が異なるため専用実装。
+fn readSleb33Impl(self: *Reader) Error!i64 {
+    const bits: usize = 33;
+    const max_bytes: usize = (bits + 6) / 7; // 5
+    var result: u64 = 0;
+    var shift: usize = 0;
+    var byte: u8 = 0;
+    var i: usize = 0;
+    while (true) {
+        if (i >= max_bytes) return Error.Leb128Overflow;
+        byte = try self.readByte();
+        result |= @as(u64, byte & 0x7F) << @intCast(shift);
+        shift += 7;
+        i += 1;
+        if (byte & 0x80 == 0) break;
+    }
+
+    if (shift >= bits) {
+        // 満杯（5 バイト）: 33 ビットを超える未使用ビットは符号ビット（bit 32）と一致。
+        const shift_start: usize = shift - 7;
+        const sign_pos: usize = bits - 1 - shift_start;
+        const sign: u1 = @intCast((byte >> @intCast(sign_pos)) & 1);
+        const unused_start: usize = sign_pos + 1;
+        const low_mask: u8 = @intCast((@as(u16, 1) << @intCast(unused_start)) - 1);
+        const unused_mask: u8 = @as(u8, 0x7F) & ~low_mask;
+        const expect: u8 = if (sign == 1) unused_mask else 0;
+        if (byte & unused_mask != expect) return Error.Leb128Overflow;
+        // 33 ビットへマスクし、符号ビット（bit 32）で 64 ビットへ符号拡張。
+        result &= (@as(u64, 1) << 33) - 1;
+        if (sign == 1) result |= ~@as(u64, 0) << 33;
+    } else {
+        // 短い値: 最終バイトの符号ビット(0x40)が立っていれば符号拡張。
+        if (byte & 0x40 != 0) result |= ~@as(u64, 0) << @intCast(shift);
+    }
+
+    return @bitCast(result);
+}
+
 const testing = std.testing;
 
 fn expectUleb32(bytes: []const u8, want: u32) !void {
@@ -157,9 +207,15 @@ fn expectSleb64(bytes: []const u8, want: i64) !void {
     try testing.expect(r.eof());
 }
 
+fn expectSleb33(bytes: []const u8, want: i64) !void {
+    var r = Reader.init(bytes);
+    try testing.expectEqual(want, try r.readSleb33());
+    try testing.expect(r.eof());
+}
+
 test "uleb32 valid encodings" {
-    try expectUleb32(&.{ 0x00 }, 0);
-    try expectUleb32(&.{ 0x7F }, 127);
+    try expectUleb32(&.{0x00}, 0);
+    try expectUleb32(&.{0x7F}, 127);
     try expectUleb32(&.{ 0x80, 0x01 }, 128);
     try expectUleb32(&.{ 0xAC, 0x02 }, 300);
     try expectUleb32(&.{ 0xE5, 0x8E, 0x26 }, 624485);
@@ -181,15 +237,15 @@ test "uleb32 rejects malformed" {
 }
 
 test "uleb64 valid encodings" {
-    try expectUleb64(&.{ 0x00 }, 0);
+    try expectUleb64(&.{0x00}, 0);
     try expectUleb64(&.{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01 }, std.math.maxInt(u64));
 }
 
 test "sleb32 valid encodings" {
-    try expectSleb32(&.{ 0x00 }, 0);
-    try expectSleb32(&.{ 0x7F }, -1);
-    try expectSleb32(&.{ 0x7E }, -2);
-    try expectSleb32(&.{ 0x40 }, -64);
+    try expectSleb32(&.{0x00}, 0);
+    try expectSleb32(&.{0x7F}, -1);
+    try expectSleb32(&.{0x7E}, -2);
+    try expectSleb32(&.{0x40}, -64);
     try expectSleb32(&.{ 0xBF, 0x7F }, -65);
     try expectSleb32(&.{ 0xC0, 0x00 }, 64);
     try expectSleb32(&.{ 0xFF, 0xFF, 0xFF, 0xFF, 0x07 }, std.math.maxInt(i32));
@@ -197,12 +253,41 @@ test "sleb32 valid encodings" {
 }
 
 test "sleb64 valid encodings" {
-    try expectSleb64(&.{ 0x00 }, 0);
-    try expectSleb64(&.{ 0x7F }, -1);
+    try expectSleb64(&.{0x00}, 0);
+    try expectSleb64(&.{0x7F}, -1);
     // max i64: 0x7FFFFFFFFFFFFFFF
     try expectSleb64(&.{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 }, std.math.maxInt(i64));
     // min i64: 0x8000000000000000
     try expectSleb64(&.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7F }, std.math.minInt(i64));
+}
+
+test "sleb33 valid encodings" {
+    try expectSleb33(&.{0x00}, 0);
+    try expectSleb33(&.{0x01}, 1);
+    try expectSleb33(&.{0x7F}, -1);
+    try expectSleb33(&.{0x7E}, -2);
+    // 非カノニカルな 5 バイトの -1（符号拡張ビットが 33/34 ビット目まで 1）。
+    try expectSleb33(&.{ 0xFF, 0xFF, 0xFF, 0xFF, 0x7F }, -1);
+    // max 非負 s33（bit 32 = 0）: 2^32 - 1 = 0xFFFFFFFF。
+    try expectSleb33(&.{ 0xFF, 0xFF, 0xFF, 0xFF, 0x0F }, 4294967295);
+    // 2^31 - 1 = 0x7FFFFFFF（符号ビット直下まで 1 の正値）。
+    try expectSleb33(&.{ 0xFF, 0xFF, 0xFF, 0xFF, 0x07 }, std.math.maxInt(i32));
+    // min s33: -2^32 = 0x100000000 の符号拡張（5 バイト）。
+    try expectSleb33(&.{ 0x80, 0x80, 0x80, 0x80, 0x70 }, -4294967296);
+}
+
+test "sleb33 rejects malformed" {
+    // 6 バイトは s33 の最大 5 バイトを超える。
+    var r = Reader.init(&.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x00 });
+    try testing.expectError(Error.Leb128Overflow, r.readSleb33());
+    // 満杯（5 バイト）で未使用ビットが符号ビットと不一致（sign == 0 なのに未使用ビットが 1）。
+    // 0x80 0x80 0x80 0x80 0x20: 最終バイト 0x20 は bit 5 が 1（未使用）で符号ビット（bit 4）は 0。
+    var r2 = Reader.init(&.{ 0x80, 0x80, 0x80, 0x80, 0x20 });
+    try testing.expectError(Error.Leb128Overflow, r2.readSleb33());
+    // 満杯（5 バイト）で sign == 1 なのに未使用ビットが 0（符号拡張不一致）。
+    // 0x80 0x80 0x80 0x80 0x10: 最終バイト 0x10 は符号ビット（bit 4）が 1 で未使用ビット（bit 5,6）が 0。
+    var r3 = Reader.init(&.{ 0x80, 0x80, 0x80, 0x80, 0x10 });
+    try testing.expectError(Error.Leb128Overflow, r3.readSleb33());
 }
 
 test "sleb32 rejects malformed" {
