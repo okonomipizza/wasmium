@@ -27,6 +27,8 @@ pub const Error = error{
     InvalidTableIndex,
     /// グローバル初期化式が不正（const 式以外の命令）。
     InvalidConstExpr,
+    /// 初期化式のヒープ型・値型が不正。
+    InvalidValueType,
     /// 要素セグメントの適用先テーブルが存在しない。
     NoTable,
     /// 要素セグメントがテーブルの範囲を超える。
@@ -176,9 +178,9 @@ pub fn instantiate(
 
     // 定義関数を割り当てる。`func` は bodies への添字（定義関数のみ）。
     for (m.funcs, 0..) |type_idx, i| {
-        if (type_idx >= m.types.len) return error.InvalidTypeIndex;
+        const func_type = m.funcType(type_idx) orelse return error.InvalidTypeIndex;
         const addr = try st.allocateFunc(.{
-            .type = m.types[type_idx],
+            .type = func_type,
             .code = .{ .wasm = .{ .module = module_idx, .func = @intCast(i) } },
         });
         funcs[imported_funcs + i] = addr;
@@ -192,7 +194,7 @@ pub fn instantiate(
     // 定義グローバルを割り当てる（初期化式を評価）。
     for (m.globals, 0..) |g, i| {
         const count = imported_globals + i; // 既に初期化済みのグローバル数
-        const v = try evalConstExpr(st, funcs, globals, count, g.init);
+        const v = try evalConstExpr(st, funcs, globals, count, m.types, g.init);
         globals[count] = try st.allocateGlobal(.{ .value = v, .mutable = g.type.mutable });
     }
 
@@ -227,7 +229,7 @@ pub fn instantiate(
         if (elem.mode != .active) continue;
         if (tables.len == 0) return error.NoTable;
         if (elem.table_idx >= tables.len) return error.InvalidTableIndex;
-        const offset_val = try evalConstExpr(st, funcs, globals, globals.len, elem.offset);
+        const offset_val = try evalConstExpr(st, funcs, globals, globals.len, m.types, elem.offset);
         const table = st.table(tables[elem.table_idx]);
         const offset: u64 = switch (table.type.limits.addr_type) {
             .i32 => switch (offset_val) {
@@ -258,7 +260,7 @@ pub fn instantiate(
                 switch (table.elements) {
                     .funcs => |es| {
                         for (exprs, 0..) |expr, k| {
-                            const v = try evalConstExpr(st, funcs, globals, globals.len, expr);
+                            const v = try evalConstExpr(st, funcs, globals, globals.len, m.types, expr);
                             es[base + k] = switch (v) {
                                 .funcref => |a| a,
                                 else => return error.ElemTypeMismatch,
@@ -267,7 +269,7 @@ pub fn instantiate(
                     },
                     .externs => |es| {
                         for (exprs, 0..) |expr, k| {
-                            const v = try evalConstExpr(st, funcs, globals, globals.len, expr);
+                            const v = try evalConstExpr(st, funcs, globals, globals.len, m.types, expr);
                             es[base + k] = switch (v) {
                                 .externref => |p| p,
                                 else => return error.ElemTypeMismatch,
@@ -289,7 +291,7 @@ pub fn instantiate(
     for (m.data) |seg| {
         if (seg.mode != .active) continue;
         if (seg.mem_idx >= mems.len) return error.NoMemory;
-        const offset_val = try evalConstExpr(st, funcs, globals, globals.len, seg.offset);
+        const offset_val = try evalConstExpr(st, funcs, globals, globals.len, m.types, seg.offset);
         const mem = st.mem(mems[seg.mem_idx]);
         const offset: u64 = switch (mem.type.limits.addr_type) {
             .i32 => switch (offset_val) {
@@ -364,11 +366,13 @@ fn resolveExport(
 /// `globals` はフル index 空間のマッピング。`count` は「既に初期化済みの
 /// グローバル数」で、`global.get` が参照できるのはこれより小さい index のみ
 /// （後のグローバルはまだ値が確定していない）。
+/// `types` はモジュールの型空間（`ref.null` の型インデックス解決用）。
 fn evalConstExpr(
     st: *Store,
     funcs: []const FuncAddr,
     globals: []const GlobalAddr,
     count: usize,
+    types: []const module.SubType,
     bytes: []const u8,
 ) Error!Value {
     var r = reader.Reader.init(bytes);
@@ -387,12 +391,12 @@ fn evalConstExpr(
                 result = st.global(globals[idx]).value;
             },
             0xD0 => { // ref.null (heaptype)
-                const ht = try r.readByte();
-                result = switch (ht) {
-                    0x70 => .{ .funcref = null },
-                    0x6F => .{ .externref = null },
-                    else => return error.InvalidConstExpr,
-                };
+                const ht = try value.readHeapType(&r);
+                switch (ht) {
+                    .type_idx => |ti| if (ti >= types.len) return error.InvalidTypeIndex,
+                    else => {},
+                }
+                result = value.nullValueForHeapType(ht);
             },
             0xD2 => { // ref.func (funcidx)
                 const idx = try r.readUleb32();
@@ -554,6 +558,58 @@ test "instantiate global.get references earlier global" {
 
     try testing.expectEqual(@as(usize, 2), inst.globals.len);
     try testing.expectEqual(Value{ .i32 = 7 }, st.global(inst.globals[1]).value);
+}
+
+test "instantiate global with typed reference ref.null" {
+    // (module (type (func)) (type (struct))
+    //   (global (ref null 1) (ref.null 1)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x02, 0x60, 0x00, 0x00, 0x5F, 0x00, // types: func, empty struct
+        0x06, 0x07, 0x01, 0x63, 0x01, 0x00, 0xD0, 0x01, 0x0B, // global: (ref null type 1) = ref.null 1
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), inst.globals.len);
+    try testing.expect(st.global(inst.globals[0]).value.eql(.{ .funcref = null }));
+}
+
+test "instantiate global with abstract GC reference ref.null" {
+    // (module (global (ref null any) (ref.null any)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x07, 0x01, 0x63, 0x6E, 0x00, 0xD0, 0x6E, 0x0B, // global: (ref null any) = ref.null any
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    var inst = try instantiate(testing.allocator, &st, 0, &d.module, &.{});
+    defer inst.deinit(testing.allocator);
+
+    try testing.expect(st.global(inst.globals[0]).value.eql(.{ .funcref = null }));
+}
+
+test "instantiate global with out-of-range ref.null type index fails" {
+    // (module (type (func)) (global (ref null 5) (ref.null 5)))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x06, 0x07,
+        0x01, 0x63, 0x05, 0x00, 0xD0, 0x05, 0x0B,
+    };
+    var d = try decodeBytes(&bytes);
+    defer d.deinit();
+
+    var st = Store.init(testing.allocator);
+    defer st.deinit();
+    try testing.expectError(error.InvalidTypeIndex, instantiate(testing.allocator, &st, 0, &d.module, &.{}));
 }
 
 test "instantiate global ref.null funcref" {

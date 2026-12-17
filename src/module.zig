@@ -23,9 +23,103 @@ pub const FuncType = struct {
 
     /// 型の等価性（引数・戻り値の列が一致するか）。
     pub fn eql(self: FuncType, other: FuncType) bool {
-        return std.mem.eql(ValType, self.params, other.params) and
-            std.mem.eql(ValType, self.results, other.results);
+        return valTypeSliceEql(self.params, other.params) and
+            valTypeSliceEql(self.results, other.results);
     }
+};
+
+fn valTypeSliceEql(a: []const ValType, b: []const ValType) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!x.eql(y)) return false;
+    }
+    return true;
+}
+
+/// ストレージ型（struct / array のフィールド型）。
+/// 値型に加え、パックされた i8 / i16 を持つ。
+pub const StorageType = union(enum) {
+    i8,
+    i16,
+    val: ValType,
+
+    pub fn eql(a: StorageType, b: StorageType) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .i8, .i16 => true,
+            .val => |v| v.eql(b.val),
+        };
+    }
+};
+
+/// フィールド型（ストレージ型 + 可変性）。
+pub const FieldType = struct {
+    storage: StorageType,
+    mutable: bool,
+
+    pub fn eql(a: FieldType, b: FieldType) bool {
+        return a.mutable == b.mutable and a.storage.eql(b.storage);
+    }
+};
+
+/// struct 複合型。
+pub const StructType = struct {
+    fields: []const FieldType,
+};
+
+/// array 複合型。
+pub const ArrayType = struct {
+    field: FieldType,
+};
+
+/// 複合型（型セクションの 1 エントリが持つ型本体）。
+pub const CompositeType = union(enum) {
+    func: FuncType,
+    struct_: StructType,
+    array: ArrayType,
+
+    pub fn eql(a: CompositeType, b: CompositeType) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .func => |f| f.eql(b.func),
+            .struct_ => |s| blk: {
+                if (s.fields.len != b.struct_.fields.len) break :blk false;
+                for (s.fields, b.struct_.fields) |x, y| {
+                    if (!x.eql(y)) break :blk false;
+                }
+                break :blk true;
+            },
+            .array => |arr| arr.field.eql(b.array.field),
+        };
+    }
+};
+
+/// サブタイプ定義（final フラグ + スーパータイプ列 + 複合型）。
+/// 型セクションの型インデックス空間はこの列の添字で表される。
+pub const SubType = struct {
+    final: bool = true,
+    /// 直接のスーパータイプの型インデックス列（型空間内）。
+    supertypes: []const u32 = &.{},
+    composite: CompositeType,
+
+    pub fn isFunc(self: SubType) bool {
+        return std.meta.activeTag(self.composite) == .func;
+    }
+
+    /// 複合型（実体）が等しいか。final / supertypes も含めて比較する。
+    pub fn eql(a: SubType, b: SubType) bool {
+        if (a.final != b.final) return false;
+        if (!std.mem.eql(u32, a.supertypes, b.supertypes)) return false;
+        return a.composite.eql(b.composite);
+    }
+};
+
+/// 再帰型グループの境界（型インデックス空間上の範囲）。
+pub const RecGroup = struct {
+    /// グループ先頭の型インデックス。
+    start: u32,
+    /// グループに含まれる型の数。
+    count: u32,
 };
 
 /// テーブル型。要素型（funcref/externref）とサイズ制限。
@@ -137,7 +231,10 @@ pub const Data = struct {
 /// 各スライスはデコーダに渡したアロケータが所有する。
 /// data count / tag セクションは後で追加する。
 pub const Module = struct {
-    types: []const FuncType,
+    /// 型セクションの型定義（インデックス空間はこの列の添字）。
+    types: []const SubType,
+    /// 再帰型グループの境界（型セクション順）。
+    rec_groups: []const RecGroup = &.{},
     imports: []const Import,
     /// 定義された各関数の型インデックス（function セクション）。
     funcs: []const u32,
@@ -154,6 +251,15 @@ pub const Module = struct {
     data: []const Data,
     /// data count セクションの値（セクション無しは null）。
     data_count: ?u32,
+
+    /// 型インデックスから関数型を引く。範囲外・関数型以外は null。
+    pub fn funcType(self: Module, idx: u32) ?FuncType {
+        if (idx >= self.types.len) return null;
+        return switch (self.types[idx].composite) {
+            .func => |ft| ft,
+            else => null,
+        };
+    }
 };
 
 const testing = std.testing;
@@ -164,4 +270,36 @@ test "FuncType eql" {
     const t3 = FuncType{ .params = &.{ .i32, .i64 }, .results = &.{} };
     try testing.expect(t1.eql(t2));
     try testing.expect(!t1.eql(t3));
+}
+
+test "FuncType eql compares reference types structurally" {
+    const non_null_func = ValType{ .ref = .{ .nullable = false, .heap_type = .func } };
+    const t1 = FuncType{ .params = &.{non_null_func}, .results = &.{ValType.funcref} };
+    const t2 = FuncType{ .params = &.{non_null_func}, .results = &.{ValType.funcref} };
+    const t3 = FuncType{ .params = &.{ValType.funcref}, .results = &.{ValType.funcref} };
+    try testing.expect(t1.eql(t2));
+    try testing.expect(!t1.eql(t3));
+}
+
+test "CompositeType and SubType eql" {
+    const arr1 = CompositeType{ .array = .{ .field = .{ .storage = .i8, .mutable = true } } };
+    const arr2 = CompositeType{ .array = .{ .field = .{ .storage = .i8, .mutable = true } } };
+    const arr3 = CompositeType{ .array = .{ .field = .{ .storage = .i16, .mutable = true } } };
+    try testing.expect(arr1.eql(arr2));
+    try testing.expect(!arr1.eql(arr3));
+
+    const st1 = CompositeType{ .struct_ = .{ .fields = &.{
+        .{ .storage = .{ .val = .i32 }, .mutable = false },
+        .{ .storage = .i8, .mutable = true },
+    } } };
+    const st2 = CompositeType{ .struct_ = .{ .fields = &.{
+        .{ .storage = .{ .val = .i32 }, .mutable = false },
+        .{ .storage = .i8, .mutable = true },
+    } } };
+    try testing.expect(st1.eql(st2));
+
+    const sub_final = SubType{ .composite = arr1 };
+    const sub_open = SubType{ .final = false, .composite = arr1 };
+    try testing.expect(!sub_final.eql(sub_open));
+    try testing.expect(sub_final.isFunc() == false);
 }

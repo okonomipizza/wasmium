@@ -4,6 +4,8 @@ const value = @import("value.zig");
 
 const Reader = reader.Reader;
 const ValType = value.ValType;
+const HeapType = value.HeapType;
+const readValType = value.readValType;
 
 pub const Error = error{
     UnsupportedOpcode,
@@ -540,7 +542,8 @@ pub const Instruction = union(enum) {
     select_t: ValType,
 
     // reference
-    ref_null: ValType,
+    /// ref.null の即値（ヒープ型）。
+    ref_null: HeapType,
     ref_is_null,
     ref_func: u32,
 
@@ -821,11 +824,16 @@ fn readBlockType(r: *Reader) Error!BlockType {
         _ = try r.readByte();
         return .empty;
     }
-    if (b == 0x7F or b == 0x7E or b == 0x7D or b == 0x7C or b == 0x70 or b == 0x6F or b == 0x7B) {
-        return .{ .value = try ValType.fromByte(try r.readByte()) };
+    // 値型の先頭バイト（数値・v128・参照型リード 0x63/0x64・抽象ヒープ型 0x69..0x74）。
+    const is_valtype_lead = switch (b) {
+        0x7B...0x7F, 0x63, 0x64, 0x69...0x74 => true,
+        else => false,
+    };
+    if (is_valtype_lead) {
+        return .{ .value = try readValType(r) };
     }
     // それ以外は s33 の type index（多値ブロック）。先頭バイトも含めて LEB として読む。
-    // 負値は 2.0 コアでは無効。
+    // 負値は不正なブロック型。
     const ti = try r.readSleb33();
     if (ti < 0) return error.UnsupportedBlockType;
     return .{ .type_idx = @intCast(ti) };
@@ -882,8 +890,7 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0x1C => blk: {
             const n = try r.readUleb32();
             if (n != 1) return error.UnsupportedOpcode; // 2.0 では長さ 1 のみ
-            const t = try r.readByte();
-            break :blk .{ .select_t = try ValType.fromByte(t) };
+            break :blk .{ .select_t = try readValType(r) };
         },
 
         // variable
@@ -898,15 +905,7 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         0x26 => .{ .table_set = try r.readUleb32() },
 
         // reference
-        0xD0 => blk: {
-            const ht = try r.readByte();
-            const vt = switch (ht) {
-                0x70 => ValType.funcref,
-                0x6F => ValType.externref,
-                else => return error.UnsupportedOpcode,
-            };
-            break :blk .{ .ref_null = vt };
-        },
+        0xD0 => .{ .ref_null = try value.readHeapType(r) },
         0xD1 => .ref_is_null,
         0xD2 => .{ .ref_func = try r.readUleb32() },
 
@@ -1459,7 +1458,7 @@ test "decode reference ops" {
     defer d.deinit();
     const insns = d.instructions;
     try testing.expectEqual(@as(usize, 4), insns.len);
-    try testing.expectEqual(Instruction{ .ref_null = .funcref }, insns[0]);
+    try testing.expectEqual(Instruction{ .ref_null = .func }, insns[0]);
     try testing.expectEqual(Instruction.ref_is_null, insns[1]);
     try testing.expectEqual(Instruction{ .ref_func = 0 }, insns[2]);
 }
@@ -1468,7 +1467,36 @@ test "decode ref.null externref" {
     const code = [_]u8{ 0xD0, 0x6F, 0x0B };
     var d = try decodeWith(&code);
     defer d.deinit();
-    try testing.expectEqual(Instruction{ .ref_null = .externref }, d.instructions[0]);
+    try testing.expectEqual(Instruction{ .ref_null = .extern_ }, d.instructions[0]);
+}
+
+test "decode ref.null typed heap types" {
+    // ref.null (type 5) ; ref.null exn ; end
+    const code = [_]u8{ 0xD0, 0x05, 0xD0, 0x69, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(@as(usize, 3), d.instructions.len);
+    try testing.expectEqual(Instruction{ .ref_null = .{ .type_idx = 5 } }, d.instructions[0]);
+    try testing.expectEqual(Instruction{ .ref_null = .exn }, d.instructions[1]);
+}
+
+test "decode block with typed reference block types" {
+    // block (result (ref null 3)) ; block (result (ref extern)) ; end ; end ; end
+    const code = [_]u8{ 0x02, 0x63, 0x03, 0x02, 0x64, 0x6F, 0x0B, 0x0B, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const null_idx3 = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 3 } } };
+    const non_null_extern = ValType{ .ref = .{ .nullable = false, .heap_type = .extern_ } };
+    try testing.expectEqual(BlockType{ .value = null_idx3 }, d.instructions[0].block.block_type);
+    try testing.expectEqual(BlockType{ .value = non_null_extern }, d.instructions[1].block.block_type);
+}
+
+test "decode select_t with typed reference" {
+    // select (result (ref null func)) ; end
+    const code = [_]u8{ 0x1C, 0x01, 0x63, 0x70, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    try testing.expectEqual(Instruction{ .select_t = ValType.funcref }, d.instructions[0]);
 }
 
 test "decode typed select" {

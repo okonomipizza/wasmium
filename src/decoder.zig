@@ -5,7 +5,10 @@ const value = @import("value.zig");
 
 const Reader = reader.Reader;
 const ValType = value.ValType;
+const readValType = value.readValType;
 const Module = module.Module;
+const SubType = module.SubType;
+const CompositeType = module.CompositeType;
 const FuncType = module.FuncType;
 const Limits = module.Limits;
 const AddrType = module.AddrType;
@@ -51,7 +54,8 @@ pub const Decoder = struct {
     alloc: std.mem.Allocator,
     reader: Reader,
 
-    types: std.ArrayList(FuncType),
+    types: std.ArrayList(SubType),
+    rec_groups: std.ArrayList(module.RecGroup),
     imports: std.ArrayList(Import),
     funcs: std.ArrayList(u32),
     tables: std.ArrayList(TableType),
@@ -69,6 +73,7 @@ pub const Decoder = struct {
             .alloc = alloc,
             .reader = Reader.init(bytes),
             .types = .empty,
+            .rec_groups = .empty,
             .imports = .empty,
             .funcs = .empty,
             .tables = .empty,
@@ -121,6 +126,7 @@ pub const Decoder = struct {
 
         return .{
             .types = try self.types.toOwnedSlice(self.alloc),
+            .rec_groups = try self.rec_groups.toOwnedSlice(self.alloc),
             .imports = try self.imports.toOwnedSlice(self.alloc),
             .funcs = try self.funcs.toOwnedSlice(self.alloc),
             .tables = try self.tables.toOwnedSlice(self.alloc),
@@ -140,13 +146,62 @@ pub const Decoder = struct {
     fn readTypeSection(self: *Decoder, sr: *Reader) Error!void {
         const count = try sr.readUleb32();
         for (0..count) |_| {
-            const form = try sr.readByte();
-            if (form != 0x60) return error.UnsupportedTypeForm; // 0x60 = func（GC 型は後回し）
-            const params = try self.readValTypeVec(sr);
-            const results = try self.readValTypeVec(sr);
-            try self.types.append(self.alloc, .{ .params = params, .results = results });
+            const start: u32 = @intCast(self.types.items.len);
+            if ((try sr.peekByte()) == 0x4E) {
+                // 再帰グループ: 0x4E vec(subtype)
+                _ = try sr.readByte();
+                const n = try sr.readUleb32();
+                for (0..n) |_| {
+                    try self.types.append(self.alloc, try self.readSubType(sr));
+                }
+            } else {
+                // 単一の subtype（暗黙の 1 要素再帰グループ）
+                try self.types.append(self.alloc, try self.readSubType(sr));
+            }
+            const end: u32 = @intCast(self.types.items.len);
+            if (end > start) {
+                try self.rec_groups.append(self.alloc, .{ .start = start, .count = end - start });
+            }
         }
         if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    /// subtype を読む。
+    /// 0x4F vec(typeidx) comptype = final sub、0x50 ... = 非 final sub、
+    /// comptype 直接 = final sub（supertypes なし）。
+    fn readSubType(self: *Decoder, sr: *Reader) Error!SubType {
+        const form = try sr.peekByte();
+        var final = true;
+        var supertypes: []const u32 = &.{};
+        if (form == 0x4F or form == 0x50) {
+            _ = try sr.readByte();
+            final = form == 0x4F;
+            const n = try readCount(sr);
+            const xs = try self.alloc.alloc(u32, n);
+            for (xs) |*x| x.* = try sr.readUleb32();
+            supertypes = xs;
+        }
+        const ct = try self.readCompositeType(sr);
+        return .{ .final = final, .supertypes = supertypes, .composite = ct };
+    }
+
+    /// 複合型を読む（0x60 func / 0x5E array / 0x5F struct）。
+    fn readCompositeType(self: *Decoder, sr: *Reader) Error!CompositeType {
+        const form = try sr.readByte();
+        return switch (form) {
+            0x60 => .{ .func = .{
+                .params = try self.readValTypeVec(sr),
+                .results = try self.readValTypeVec(sr),
+            } },
+            0x5E => .{ .array = .{ .field = try readFieldType(sr) } },
+            0x5F => blk: {
+                const n = try readCount(sr);
+                const fields = try self.alloc.alloc(module.FieldType, n);
+                for (fields) |*f| f.* = try readFieldType(sr);
+                break :blk .{ .struct_ = .{ .fields = fields } };
+            },
+            else => return error.UnsupportedTypeForm,
+        };
     }
 
     fn readImportSection(self: *Decoder, sr: *Reader) Error!void {
@@ -246,7 +301,7 @@ pub const Decoder = struct {
                 },
                 1 => {
                     // passive・reftype・funcidx 列（tableidx/offset 即値は無い）。
-                    try self.readRefType(sr);
+                    _ = try readRefType(sr);
                     const n = try sr.readUleb32();
                     const funcs = try self.alloc.alloc(u32, n);
                     for (funcs) |*f| {
@@ -263,7 +318,7 @@ pub const Decoder = struct {
                     // アクティブ・table 指定・funcidx 列（tableidx + offset 式 + reftype + funcidx 列）。
                     const table_idx = try sr.readUleb32();
                     const offset = try self.readConstExpr(sr);
-                    try self.readRefType(sr);
+                    _ = try readRefType(sr);
                     const n = try sr.readUleb32();
                     const funcs = try self.alloc.alloc(u32, n);
                     for (funcs) |*f| {
@@ -278,7 +333,7 @@ pub const Decoder = struct {
                 },
                 3 => {
                     // declarative・reftype・funcidx 列（tableidx/offset 即値は無い）。
-                    try self.readRefType(sr);
+                    _ = try readRefType(sr);
                     const n = try sr.readUleb32();
                     const funcs = try self.alloc.alloc(u32, n);
                     for (funcs) |*f| {
@@ -310,14 +365,10 @@ pub const Decoder = struct {
                     // アクティブ・table 指定・reftype・式形式（tableidx + offset 式 + reftype + 式ベクトル）。
                     const table_idx = try sr.readUleb32();
                     const offset = try self.readConstExpr(sr);
-                    const reftype = try sr.readByte();
                     // reftype は受理可能な値かだけ検証し、Elem には保持しない。
                     // 実際の型整合（reftype とテーブル要素型の一致）は instantiate 時の
                     // テーブル要素型と式結果の照合で担保される（validator 不在の制約）。
-                    switch (reftype) {
-                        0x70, 0x6F => {},
-                        else => return error.UnsupportedTableElemType,
-                    }
+                    _ = try readRefType(sr);
                     const n = try sr.readUleb32();
                     const exprs = try self.alloc.alloc([]const u8, n);
                     for (exprs) |*e| {
@@ -388,10 +439,10 @@ pub const Decoder = struct {
     // ---- 共通の構成要素 ----
 
     fn readValTypeVec(self: *Decoder, sr: *Reader) Error![]const ValType {
-        const count = try sr.readUleb32();
+        const count = try readCount(sr);
         const slice = try self.alloc.alloc(ValType, count);
         for (slice) |*s| {
-            s.* = try ValType.fromByte(try sr.readByte());
+            s.* = try readValType(sr);
         }
         return slice;
     }
@@ -403,22 +454,13 @@ pub const Decoder = struct {
     }
 
     fn readLocals(self: *Decoder, br: *Reader) Error![]const LocalDecl {
-        const count = try br.readUleb32();
+        const count = try readCount(br);
         const locals = try self.alloc.alloc(LocalDecl, count);
         for (locals) |*l| {
             l.count = try br.readUleb32();
-            l.val_type = try ValType.fromByte(try br.readByte());
+            l.val_type = try readValType(br);
         }
         return locals;
-    }
-
-    /// reftype 即値（0x70 funcref / 0x6F externref）を読み、受理検証する。
-    fn readRefType(self: *Decoder, sr: *Reader) Error!void {
-        _ = self;
-        switch (try sr.readByte()) {
-            0x70, 0x6F => {},
-            else => return error.UnsupportedTableElemType,
-        }
     }
 
     /// 定数式（初期化式）を読み、生バイト列（末尾 0x0B 含む）をコピーして返す。
@@ -434,7 +476,7 @@ pub const Decoder = struct {
                 0x43 => _ = try sr.readBytes(4), // f32.const
                 0x44 => _ = try sr.readBytes(8), // f64.const
                 0x23 => _ = try sr.readUleb32(), // global.get
-                0xD0 => _ = try sr.readByte(), // ref.null (heaptype)
+                0xD0 => _ = try value.readHeapType(sr), // ref.null (heaptype)
                 0xD2 => _ = try sr.readUleb32(), // ref.func
                 0xFD => { // v128.const（サブオペコード 0x0C + 16 バイト）
                     const sub = try sr.readUleb32();
@@ -465,13 +507,48 @@ fn readLimits(sr: *Reader) Error!Limits {
 }
 
 fn readTableType(sr: *Reader) Error!TableType {
-    const reftype = try sr.readByte();
-    const elem_type: ValType = switch (reftype) {
-        0x70 => .funcref,
-        0x6F => .externref,
-        else => return error.UnsupportedTableElemType,
-    };
+    const elem_type = try readRefType(sr);
     return .{ .elem_type = elem_type, .limits = try readLimits(sr) };
+}
+
+/// reftype（参照型）を読み、参照型でなければ `UnsupportedTableElemType` にする。
+/// 要素数宣言を読む。各要素は少なくとも 1 バイトを消費するので、
+/// 残りバイト数を超える宣言は事前に拒否して過大な確保を防ぐ。
+fn readCount(sr: *Reader) Error!u32 {
+    const n = try sr.readUleb32();
+    if (n > sr.remaining()) return error.UnexpectedEnd;
+    return n;
+}
+
+fn readRefType(sr: *Reader) Error!ValType {
+    const vt = readValType(sr) catch |e| switch (e) {
+        error.InvalidValueType => return error.UnsupportedTableElemType,
+        else => return e,
+    };
+    if (!vt.isRef()) return error.UnsupportedTableElemType;
+    return vt;
+}
+
+/// フィールド型（storagetype mut）。storagetype は valtype かパック型
+/// （0x78 = i8, 0x77 = i16）。
+fn readFieldType(sr: *Reader) Error!module.FieldType {
+    const storage: module.StorageType = switch (try sr.peekByte()) {
+        0x78 => blk: {
+            _ = try sr.readByte();
+            break :blk .i8;
+        },
+        0x77 => blk: {
+            _ = try sr.readByte();
+            break :blk .i16;
+        },
+        else => .{ .val = try readValType(sr) },
+    };
+    const mutable = switch (try sr.readByte()) {
+        0x00 => false,
+        0x01 => true,
+        else => return error.InvalidMutability,
+    };
+    return .{ .storage = storage, .mutable = mutable };
 }
 
 fn readMemType(sr: *Reader) Error!MemType {
@@ -479,7 +556,7 @@ fn readMemType(sr: *Reader) Error!MemType {
 }
 
 fn readGlobalType(sr: *Reader) Error!GlobalType {
-    const vt = try ValType.fromByte(try sr.readByte());
+    const vt = try readValType(sr);
     const mut = try sr.readByte();
     const mutable = switch (mut) {
         0x00 => false,
@@ -521,8 +598,11 @@ test "decode minimal module with empty function" {
     defer d.deinit();
     const m = d.module;
     try testing.expectEqual(@as(usize, 1), m.types.len);
-    try testing.expectEqual(@as(usize, 0), m.types[0].params.len);
-    try testing.expectEqual(@as(usize, 0), m.types[0].results.len);
+    try testing.expect(m.types[0].isFunc());
+    try testing.expectEqual(@as(usize, 0), m.types[0].composite.func.params.len);
+    try testing.expectEqual(@as(usize, 0), m.types[0].composite.func.results.len);
+    try testing.expectEqual(@as(usize, 1), m.rec_groups.len);
+    try testing.expectEqual(module.RecGroup{ .start = 0, .count = 1 }, m.rec_groups[0]);
     try testing.expectEqual(@as(usize, 1), m.funcs.len);
     try testing.expectEqual(@as(u32, 0), m.funcs[0]);
     try testing.expectEqual(@as(usize, 1), m.bodies.len);
@@ -603,6 +683,123 @@ test "decode rejects shared and custom-page-size limits flags" {
         0x05, 0x03, 0x01, 0x08, 0x01, // memory: flag 0x08 (custom page size), min 1
     };
     try testing.expectError(error.InvalidLimitsFlag, decodeWith(&custom));
+}
+
+test "decode type section with struct, array and rec types" {
+    // 型セクション 5 エントリ:
+    //   type 0: (func () -> i32)
+    //   type 1: (struct (field (mut i32)))
+    //   type 2: (array (mut i8))
+    //   rec { type 3: (struct (field (ref null 3))), type 4: (array (mut i8)) }
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x16, 0x04, 0x60, 0x00, 0x01, 0x7F, 0x5F,
+        0x01, 0x7F, 0x01, 0x5E, 0x78, 0x01, 0x4E, 0x02,
+        0x5F, 0x01, 0x63, 0x03, 0x00, 0x5E, 0x78, 0x01,
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+
+    try testing.expectEqual(@as(usize, 5), m.types.len);
+    try testing.expectEqual(@as(usize, 4), m.rec_groups.len);
+    try testing.expectEqual(module.RecGroup{ .start = 0, .count = 1 }, m.rec_groups[0]);
+    try testing.expectEqual(module.RecGroup{ .start = 1, .count = 1 }, m.rec_groups[1]);
+    try testing.expectEqual(module.RecGroup{ .start = 2, .count = 1 }, m.rec_groups[2]);
+    try testing.expectEqual(module.RecGroup{ .start = 3, .count = 2 }, m.rec_groups[3]);
+
+    try testing.expect(m.types[0].isFunc());
+    try testing.expectEqual(@as(usize, 1), m.types[0].composite.func.results.len);
+    try testing.expect((@as(ValType, .i32)).eql(m.types[0].composite.func.results[0]));
+
+    try testing.expect(std.meta.activeTag(m.types[1].composite) == .struct_);
+    try testing.expectEqual(@as(usize, 1), m.types[1].composite.struct_.fields.len);
+    const f1 = m.types[1].composite.struct_.fields[0];
+    try testing.expect(f1.mutable);
+    try testing.expect(std.meta.activeTag(f1.storage) == .val);
+    try testing.expect((@as(ValType, .i32)).eql(f1.storage.val));
+
+    try testing.expect(std.meta.activeTag(m.types[2].composite) == .array);
+    const a2 = m.types[2].composite.array.field;
+    try testing.expect(a2.mutable);
+    try testing.expect(std.meta.activeTag(a2.storage) == .i8);
+
+    try testing.expect(std.meta.activeTag(m.types[3].composite) == .struct_);
+    const f3 = m.types[3].composite.struct_.fields[0];
+    try testing.expect(!f3.mutable);
+    const expected_ref = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 3 } } };
+    try testing.expect(expected_ref.eql(f3.storage.val));
+
+    try testing.expect(std.meta.activeTag(m.types[4].composite) == .array);
+    try testing.expect(std.meta.activeTag(m.types[4].composite.array.field.storage) == .i8);
+}
+
+test "decode subtype final flag and supertypes" {
+    // type 0: 通常の func、type 1: sub (type 0) func（非 final）。
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x0A, 0x02, 0x60, 0x00, 0x00, 0x50, 0x01,
+        0x00, 0x60, 0x00, 0x00,
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+
+    try testing.expectEqual(@as(usize, 2), m.types.len);
+    try testing.expect(m.types[0].final);
+    try testing.expectEqual(@as(usize, 0), m.types[0].supertypes.len);
+    try testing.expect(!m.types[1].final);
+    try testing.expectEqualSlices(u32, &.{0}, m.types[1].supertypes);
+    try testing.expect(m.types[1].isFunc());
+}
+
+test "decode final subtype with supertypes and struct i16 field" {
+    // type 0: (func)、type 1: sub final (type 0) (struct (field i16))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x0B, 0x02, 0x60, 0x00, 0x00, 0x4F, 0x01,
+        0x00, 0x5F, 0x01, 0x77, 0x00,
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+
+    try testing.expectEqual(@as(usize, 2), m.types.len);
+    try testing.expect(m.types[1].final);
+    try testing.expectEqualSlices(u32, &.{0}, m.types[1].supertypes);
+    try testing.expect(std.meta.activeTag(m.types[1].composite) == .struct_);
+    const f = m.types[1].composite.struct_.fields[0];
+    try testing.expect(!f.mutable);
+    try testing.expect(std.meta.activeTag(f.storage) == .i16);
+}
+
+test "decode typed reference table and global" {
+    // (type 0 (func)) (type 1 (struct))
+    // (table 2 (ref null 1)) (global (ref null 1) (ref.null 1))
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x02, 0x60, 0x00, 0x00, 0x5F, 0x00, // type section
+        0x04, 0x05, 0x01, 0x63, 0x01, 0x00, 0x02, // table: (ref null type 1), min 2
+        0x06, 0x07, 0x01, 0x63, 0x01, 0x00, 0xD0, 0x01, 0x0B, // global: (ref null type 1), init ref.null type 1
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+
+    const expected = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    try testing.expectEqual(@as(usize, 1), m.tables.len);
+    try testing.expect(expected.eql(m.tables[0].elem_type));
+    try testing.expectEqual(@as(usize, 1), m.globals.len);
+    try testing.expect(expected.eql(m.globals[0].type.val_type));
+    try testing.expectEqualSlices(u8, &.{ 0xD0, 0x01, 0x0B }, m.globals[0].init);
+}
+
+test "decode rejects unsupported composite type form" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x03, 0x01, 0x5D, 0x00,
+    };
+    try testing.expectError(error.UnsupportedTypeForm, decodeWith(&bytes));
 }
 
 test "decode v128.const global init" {

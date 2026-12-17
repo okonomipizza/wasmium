@@ -157,17 +157,6 @@ pub const Store = struct {
         self.type_arena.deinit();
     }
 
-    /// 関数型を `type_arena` から確保した所有スライスに複製する。
-    /// snapshot 復元時に、入力バッファを借用した `FuncType` を
-    /// Store 所有へ移すために使う。
-    pub fn dupeFuncType(self: *Store, ft: FuncType) std.mem.Allocator.Error!FuncType {
-        const a = self.type_arena.allocator();
-        return .{
-            .params = try a.dupe(ValType, ft.params),
-            .results = try a.dupe(ValType, ft.results),
-        };
-    }
-
     /// 関数インスタンスを追加し、そのアドレスを返す。
     pub fn allocateFunc(self: *Store, inst: FuncInst) std.mem.Allocator.Error!FuncAddr {
         try self.funcs.append(self.alloc, inst);
@@ -196,17 +185,21 @@ pub const Store = struct {
     pub fn allocateTable(self: *Store, table_type: TableType) std.mem.Allocator.Error!TableAddr {
         const min: usize = @intCast(table_type.limits.min);
         const elements = switch (table_type.elem_type) {
-            .funcref => blk: {
-                const e = try self.alloc.alloc(?FuncAddr, min);
-                @memset(e, null);
-                break :blk TableInst.Elements{ .funcs = e };
+            .ref => |rt| switch (rt.heap_type) {
+                .extern_, .noextern => blk: {
+                    const e = try self.alloc.alloc(?*anyopaque, min);
+                    @memset(e, null);
+                    break :blk TableInst.Elements{ .externs = e };
+                },
+                // func / nofunc / 型インデックス参照など func 系は関数アドレス列で保持する
+                // （型付き参照の実行時表現は将来の GC 実装で拡張）。
+                else => blk: {
+                    const e = try self.alloc.alloc(?FuncAddr, min);
+                    @memset(e, null);
+                    break :blk TableInst.Elements{ .funcs = e };
+                },
             },
-            .externref => blk: {
-                const e = try self.alloc.alloc(?*anyopaque, min);
-                @memset(e, null);
-                break :blk TableInst.Elements{ .externs = e };
-            },
-            else => unreachable, // テーブル要素型は funcref / externref のみ
+            else => unreachable, // テーブル要素型は参照型のみ
         };
         errdefer freeTableElements(self.alloc, elements);
         try self.tables.append(self.alloc, .{ .type = table_type, .elements = elements });

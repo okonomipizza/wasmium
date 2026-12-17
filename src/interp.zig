@@ -266,7 +266,7 @@ pub const Interpreter = struct {
                     const frame = &self.frames.items[self.frames.items.len - 1];
                     const mod = self.modules[frame.module_idx];
                     if (ci.type_idx >= mod.types.len) return error.InvalidTypeIndex;
-                    const expected = mod.types[ci.type_idx];
+                    const expected = mod.funcType(ci.type_idx) orelse return error.InvalidTypeIndex;
 
                     if (ci.table_idx >= frame.inst.tables.len) return error.InvalidTableIndex;
                     const table = self.store.table(frame.inst.tables[ci.table_idx]);
@@ -298,7 +298,7 @@ pub const Interpreter = struct {
                     const frame = &self.frames.items[self.frames.items.len - 1];
                     const mod = self.modules[frame.module_idx];
                     if (ci.type_idx >= mod.types.len) return error.InvalidTypeIndex;
-                    const expected = mod.types[ci.type_idx];
+                    const expected = mod.funcType(ci.type_idx) orelse return error.InvalidTypeIndex;
 
                     if (ci.table_idx >= frame.inst.tables.len) return error.InvalidTableIndex;
                     const table = self.store.table(frame.inst.tables[ci.table_idx]);
@@ -335,13 +335,16 @@ pub const Interpreter = struct {
                 },
 
                 // reference
-                .ref_null => |vt| {
-                    const v: Value = switch (vt) {
-                        .funcref => .{ .funcref = null },
-                        .externref => .{ .externref = null },
-                        else => unreachable,
-                    };
-                    try self.stack.append(self.alloc, v);
+                .ref_null => |ht| {
+                    switch (ht) {
+                        .type_idx => |ti| {
+                            const frame = self.frames.items[self.frames.items.len - 1];
+                            const mod = self.modules[frame.module_idx];
+                            if (ti >= mod.types.len) return error.InvalidTypeIndex;
+                        },
+                        else => {},
+                    }
+                    try self.stack.append(self.alloc, value.nullValueForHeapType(ht));
                 },
                 .ref_is_null => {
                     const v = self.stack.pop().?;
@@ -899,7 +902,7 @@ pub const Interpreter = struct {
                 const frame = self.frames.items[self.frames.items.len - 1];
                 const mod = self.modules[frame.module_idx];
                 if (ti >= mod.types.len) return error.InvalidTypeIndex;
-                const ft = mod.types[ti];
+                const ft = mod.funcType(ti) orelse return error.InvalidTypeIndex;
                 break :blk .{ .params = ft.params.len, .results = ft.results.len };
             },
         };
@@ -2136,9 +2139,8 @@ fn zeroValue(t: ValType) Value {
         .i64 => .{ .i64 = 0 },
         .f32 => .{ .f32 = 0 },
         .f64 => .{ .f64 = 0 },
-        .funcref => .{ .funcref = null },
-        .externref => .{ .externref = null },
         .v128 => .{ .v128 = @splat(0) },
+        .ref => |rt| value.nullValueForHeapType(rt.heap_type),
     };
 }
 
@@ -2288,8 +2290,8 @@ fn makeFixtureTypes(comptime types: []const module.FuncType, comptime func_type_
     // Module の各スライスとバッキング配列はすべて arena に確保し、
     // makeFixture が返った後も有効なままにする（スタックローカルの
     // `&.{}` リテラルはダングリングになるため）。
-    const types_arr = try a.alloc(module.FuncType, types.len);
-    for (types, 0..) |t, i| types_arr[i] = t;
+    const types_arr = try a.alloc(module.SubType, types.len);
+    for (types, 0..) |t, i| types_arr[i] = .{ .composite = .{ .func = t } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = @intCast(func_type_idx);
     const bodies = try a.alloc(FunctionBody, 1);
@@ -2773,12 +2775,12 @@ fn makeCallFixture(comptime specs: []const struct {
     const st = try a.create(Store);
     st.* = Store.init(a);
     const addrs = try a.alloc(FuncAddr, n);
-    const types = try a.alloc(module.FuncType, n);
+    const types = try a.alloc(module.SubType, n);
     const funcs = try a.alloc(u32, n);
     const bodies = try a.alloc(FunctionBody, n);
     for (0..n) |i| {
         const ft = module.FuncType{ .params = specs[i].params, .results = specs[i].results };
-        types[i] = ft;
+        types[i] = .{ .composite = .{ .func = ft } };
         funcs[i] = @intCast(i);
         addrs[i] = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = @intCast(i) } } });
         bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
@@ -2954,8 +2956,8 @@ fn makeMemFixture(
     const ft = module.FuncType{ .params = params, .results = results };
     const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
 
-    const types = try a.alloc(module.FuncType, 1);
-    types[0] = ft;
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = ft } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const bodies = try a.alloc(FunctionBody, 1);
@@ -3039,8 +3041,8 @@ fn makeMultiMemFixture(
     const ft = module.FuncType{ .params = params, .results = results };
     const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
 
-    const types = try a.alloc(module.FuncType, 1);
-    types[0] = ft;
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = ft } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const bodies = try a.alloc(FunctionBody, 1);
@@ -3607,8 +3609,8 @@ test "externref from host function via ref.is_null" {
     const h1 = try st.allocateFunc(.{ .type = host_funcs[1].type, .code = .{ .host = 1 } });
 
     // (func (result i32) call 1; ref.is_null; call 2; ref.is_null; i32.add)
-    const types = try a.alloc(FuncType, 1);
-    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const bodies = try a.alloc(FunctionBody, 1);
@@ -3710,12 +3712,12 @@ fn makeTableFixtureTyped(
     errdefer testing.allocator.destroy(st);
     st.* = Store.init(testing.allocator);
     const addrs = try a.alloc(FuncAddr, n);
-    const types = try a.alloc(module.FuncType, n);
+    const types = try a.alloc(module.SubType, n);
     const funcs = try a.alloc(u32, n);
     const bodies = try a.alloc(FunctionBody, n);
     for (0..n) |i| {
         const ft = module.FuncType{ .params = specs[i].params, .results = specs[i].results };
-        types[i] = ft;
+        types[i] = .{ .composite = .{ .func = ft } };
         funcs[i] = @intCast(i);
         addrs[i] = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = @intCast(i) } } });
         bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
@@ -5280,8 +5282,8 @@ test "call host function from wasm" {
 
     // Module は caller（type 0）のみ定義。host 関数はインポート扱いで
     // Instance の func 空間（ifuncs）にのみ存在する。
-    const types = try a.alloc(FuncType, 1);
-    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const bodies = try a.alloc(FunctionBody, 1);
@@ -5348,8 +5350,8 @@ test "tail recursion does not grow the frame stack" {
     const rec_addr = try st.allocateFunc(.{ .type = .{ .params = &.{.i32}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
     const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
 
-    const types = try a.alloc(FuncType, 1);
-    types[0] = .{ .params = &.{.i32}, .results = &.{.i32} };
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{.i32}, .results = &.{.i32} } } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const bodies = try a.alloc(FunctionBody, 1);
@@ -5432,12 +5434,12 @@ fn makeHostCallFixture(
     const st = try a.create(Store);
     st.* = Store.init(a);
     const addrs = try a.alloc(FuncAddr, n + 1);
-    const types = try a.alloc(module.FuncType, n);
+    const types = try a.alloc(module.SubType, n);
     const funcs = try a.alloc(u32, n);
     const bodies = try a.alloc(FunctionBody, n);
     for (0..n) |i| {
         const ft = module.FuncType{ .params = specs[i].params, .results = specs[i].results };
-        types[i] = ft;
+        types[i] = .{ .composite = .{ .func = ft } };
         funcs[i] = @intCast(i);
         addrs[i] = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = @intCast(i) } } });
         bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
@@ -5523,8 +5525,8 @@ test "host invoke reuses interpreter after wasm trap" {
     const wasm_addr = try st.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
     const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
 
-    const types = try a.alloc(FuncType, 1);
-    types[0] = .{ .params = &.{}, .results = &.{} };
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{} } } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const bodies = try a.alloc(FunctionBody, 1);
@@ -5610,8 +5612,8 @@ test "host function accesses caller memory" {
     const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
     const mem_addr = try st.allocateMem(.{ .limits = .{ .min = 1, .max = null } });
 
-    const types = try a.alloc(FuncType, 1);
-    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const bodies = try a.alloc(FunctionBody, 1);
@@ -5717,8 +5719,8 @@ test "host function sees null memory from memory-less caller" {
     const caller_addr = try st.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
     const host_addr = try st.allocateFunc(.{ .type = host_funcs[0].type, .code = .{ .host = 0 } });
 
-    const types = try a.alloc(FuncType, 1);
-    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const bodies = try a.alloc(FunctionBody, 1);
@@ -5764,4 +5766,55 @@ test "host function sees null memory from memory-less caller" {
 
     const r = try interp.invoke(caller_addr, &.{});
     try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "typed references end to end: rec group, struct type, and typed ref local" {
+    // types:
+    //   0: (func () -> i32)
+    //   1: (struct (field (mut i32)))
+    //   2: (array (mut i8))
+    //   3: rec { (struct (field (ref null 3))) }
+    // func 0 (type 0): local (ref null 3); ref.null (type 3); drop; i32.const 7
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x13, 0x04, 0x60, 0x00, 0x01, 0x7F, 0x5F,
+        0x01, 0x7F, 0x01, 0x5E, 0x78, 0x01, 0x4E, 0x01,
+        0x5F, 0x01, 0x63, 0x03, 0x00, 0x03, 0x02, 0x01,
+        0x00, 0x0A, 0x0C, 0x01, 0x0A, 0x01, 0x01, 0x63,
+        0x03, 0xD0, 0x03, 0x1A, 0x41, 0x07, 0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(usize, 1), r.len);
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "typed references end to end: externref local defaults to null" {
+    // type 0: (func () -> i32)
+    // func 0: local (ref null extern); local.get 0; ref.is_null
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, 0x03,
+        0x02, 0x01, 0x00, 0x0A, 0x0A, 0x01, 0x08, 0x01,
+        0x01, 0x63, 0x6F, 0x20, 0x00, 0xD1, 0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "ref.null with out-of-range type index traps" {
+    // type 0: (func () -> i32)
+    // func 0: ref.null (type 5); drop; i32.const 0
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, 0x03,
+        0x02, 0x01, 0x00, 0x0A, 0x07, 0x01, 0x05, 0x00,
+        0xD0, 0x05, 0x1A, 0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    try testing.expectError(error.InvalidTypeIndex, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
 }

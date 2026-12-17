@@ -175,7 +175,7 @@ pub const Engine = struct {
             .func => |t| t,
             else => return error.WasiImportNotFunc,
         };
-        if (type_idx >= m.types.len) return error.InvalidTypeIndex;
+        const func_type = m.funcType(type_idx) orelse return error.InvalidTypeIndex;
 
         // FuncInst の型は「インポートの宣言型」を使う。call 命令の引数ポップ数は
         // この型に従うため、モジュール側の期待と一致させる必要がある。
@@ -183,7 +183,7 @@ pub const Engine = struct {
         // 多い（LLVM レガシー ABI）。ホスト実装側は先頭の引数だけを読むので、
         // 宣言型をそのまま使えば余分な引数は無害にポップされる。
         const addr = try self.store.allocateFunc(.{
-            .type = m.types[type_idx],
+            .type = func_type,
             .code = .{ .host = host_idx },
         });
         return .{ .func = addr };

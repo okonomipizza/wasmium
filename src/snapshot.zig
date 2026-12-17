@@ -7,7 +7,9 @@ const wasi = @import("wasi.zig");
 
 const Store = store.Store;
 const ValType = value.ValType;
+const HeapType = value.HeapType;
 const Value = value.Value;
+const ValueTag = value.ValueTag;
 const Module = module.Module;
 const Instance = instance.Instance;
 
@@ -26,7 +28,11 @@ pub const magic: []const u8 = "wsmp";
 ///   - v2: reference types 対応（ValType / Value / Table に funcref/externref、
 ///         Elem に式形式、TableType に要素型を追加）。
 ///   - v5: memory64/table64 対応（Limits に addr_type を追加）。
-pub const format_version: u32 = 5;
+///   - v6: typed references 対応（ValType に nullable + HeapType を追加。
+///         型セクションを SubType / CompositeType / 再帰グループ対応にする）。
+///         payload 配置が非互換なため、旧バージョンの snapshot は
+///         `error.UnsupportedVersion` で明示的に拒否する（互換リーダは持たない）。
+pub const format_version: u32 = 6;
 
 /// ヘッダの TLV セクション種別。
 const SECTION_ENGINE_VERSION: u8 = 1;
@@ -233,9 +239,122 @@ fn writeFunc(w: *Writer, f: store.FuncInst) std.mem.Allocator.Error!void {
 
 fn writeFuncType(w: *Writer, ft: module.FuncType) std.mem.Allocator.Error!void {
     try w.int(u32, @intCast(ft.params.len));
-    for (ft.params) |p| try w.byte(@intFromEnum(p));
+    for (ft.params) |p| try writeValType(w, p);
     try w.int(u32, @intCast(ft.results.len));
-    for (ft.results) |r| try w.byte(@intFromEnum(r));
+    for (ft.results) |r| try writeValType(w, r);
+}
+
+/// Value / ValType snapshot 符号化のタグ。
+/// 0..6 は従来の ValType enum 順（ValueTag の順と一致）。
+/// 7 は `(ref null? heap)`。
+const VT_I32: u8 = 0;
+const VT_I64: u8 = 1;
+const VT_F32: u8 = 2;
+const VT_F64: u8 = 3;
+const VT_FUNCREF: u8 = 4;
+const VT_EXTERNREF: u8 = 5;
+const VT_V128: u8 = 6;
+const VT_REF: u8 = 7;
+
+/// ヒープ型符号化: 0..11 = 抽象ヒープ型（exn, array, struct, i31, eq, any,
+/// extern, func, none, noextern, nofunc, noexn）、12 = u32 の type_idx。
+const HT_TYPE_IDX: u8 = 12;
+
+fn heapTypeCode(ht: HeapType) ?u8 {
+    return switch (ht) {
+        .exn => 0,
+        .array => 1,
+        .struct_ => 2,
+        .i31 => 3,
+        .eq => 4,
+        .any => 5,
+        .extern_ => 6,
+        .func => 7,
+        .none => 8,
+        .noextern => 9,
+        .nofunc => 10,
+        .noexn => 11,
+        .type_idx => null,
+    };
+}
+
+fn heapTypeFromCode(code: u8) DeserializeError!HeapType {
+    return switch (code) {
+        0 => .exn,
+        1 => .array,
+        2 => .struct_,
+        3 => .i31,
+        4 => .eq,
+        5 => .any,
+        6 => .extern_,
+        7 => .func,
+        8 => .none,
+        9 => .noextern,
+        10 => .nofunc,
+        11 => .noexn,
+        else => error.InvalidValType,
+    };
+}
+
+fn writeValType(w: *Writer, t: ValType) std.mem.Allocator.Error!void {
+    switch (t) {
+        .i32 => try w.byte(VT_I32),
+        .i64 => try w.byte(VT_I64),
+        .f32 => try w.byte(VT_F32),
+        .f64 => try w.byte(VT_F64),
+        .v128 => try w.byte(VT_V128),
+        .ref => |r| {
+            // funcref / externref は短縮形で書く。
+            if (r.nullable and std.meta.activeTag(r.heap_type) == .func) {
+                try w.byte(VT_FUNCREF);
+                return;
+            }
+            if (r.nullable and std.meta.activeTag(r.heap_type) == .extern_) {
+                try w.byte(VT_EXTERNREF);
+                return;
+            }
+            try w.byte(VT_REF);
+            try w.byte(@intFromBool(r.nullable));
+            if (heapTypeCode(r.heap_type)) |code| {
+                try w.byte(code);
+            } else {
+                try w.byte(HT_TYPE_IDX);
+                try w.int(u32, r.heap_type.type_idx);
+            }
+        },
+    }
+}
+
+fn writeFieldType(w: *Writer, f: module.FieldType) std.mem.Allocator.Error!void {
+    switch (f.storage) {
+        .i8 => try w.byte(0),
+        .i16 => try w.byte(1),
+        .val => |vt| {
+            try w.byte(2);
+            try writeValType(w, vt);
+        },
+    }
+    try w.byte(@intFromBool(f.mutable));
+}
+
+fn writeSubType(w: *Writer, st: module.SubType) std.mem.Allocator.Error!void {
+    try w.byte(@intFromBool(st.final));
+    try writeU32Slice(w, st.supertypes);
+    switch (st.composite) {
+        .func => |ft| {
+            try w.byte(0);
+            try writeFuncType(w, ft);
+        },
+        .struct_ => |s| {
+            try w.byte(1);
+            try w.int(u32, @intCast(s.fields.len));
+            for (s.fields) |f| try writeFieldType(w, f);
+        },
+        .array => |arr| {
+            try w.byte(2);
+            try writeFieldType(w, arr.field);
+        },
+    }
 }
 
 fn writeLimits(w: *Writer, l: module.Limits) std.mem.Allocator.Error!void {
@@ -261,7 +380,7 @@ fn writeGlobal(w: *Writer, g: store.GlobalInst) SerializeError!void {
 }
 
 fn writeValue(w: *Writer, v: Value) SerializeError!void {
-    // タグは ValType の enum 順（i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5, v128=6）。
+    // タグは ValueTag の enum 順（i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5, v128=6）。
     // 浮動小数は @bitCast で生ビットを保存（NaN ペイロード・±0 を壊さない）。
     // funcref は null フラグ + 関数アドレス。externref はポインタであり直列化不可。
     try w.byte(@intFromEnum(std.meta.activeTag(v)));
@@ -284,7 +403,7 @@ fn writeValue(w: *Writer, v: Value) SerializeError!void {
 }
 
 fn writeTable(w: *Writer, t: store.TableInst) SerializeError!void {
-    try w.byte(@intFromEnum(t.type.elem_type));
+    try writeValType(w, t.type.elem_type);
     try writeLimits(w, t.type.limits);
     try w.int(u32, @intCast(t.len()));
     switch (t.elements) {
@@ -373,17 +492,27 @@ fn decodeAddrType(b: u8) DeserializeError!module.AddrType {
     };
 }
 
-fn decodeValType(b: u8) DeserializeError!ValType {
-    // ValType は enum(u8) で i32=0, i64=1, f32=2, f64=3, funcref=4, externref=5, v128=6。
-    return switch (b) {
-        @intFromEnum(ValType.i32) => .i32,
-        @intFromEnum(ValType.i64) => .i64,
-        @intFromEnum(ValType.f32) => .f32,
-        @intFromEnum(ValType.f64) => .f64,
-        @intFromEnum(ValType.funcref) => .funcref,
-        @intFromEnum(ValType.externref) => .externref,
-        @intFromEnum(ValType.v128) => .v128,
+fn readValType(r: *Reader) DeserializeError!ValType {
+    return switch (try r.byte()) {
+        VT_I32 => .i32,
+        VT_I64 => .i64,
+        VT_F32 => .f32,
+        VT_F64 => .f64,
+        VT_FUNCREF => ValType.funcref,
+        VT_EXTERNREF => ValType.externref,
+        VT_V128 => .v128,
+        VT_REF => .{ .ref = .{
+            .nullable = try r.boolean(),
+            .heap_type = try readHeapType(r),
+        } },
         else => error.InvalidValType,
+    };
+}
+
+fn readHeapType(r: *Reader) DeserializeError!HeapType {
+    return switch (try r.byte()) {
+        HT_TYPE_IDX => .{ .type_idx = try r.int(u32) },
+        else => |code| heapTypeFromCode(code),
     };
 }
 
@@ -409,10 +538,9 @@ fn readStoreBody(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeErr
     const funcs_len = try r.int(u32);
     var i: u32 = 0;
     while (i < funcs_len) : (i += 1) {
-        const f = try readFunc(r);
-        // 入力バッファを借用した type を Store 所有の arena へ複製する。
-        const owned = try s.dupeFuncType(f.type);
-        try s.funcs.append(alloc, .{ .type = owned, .code = f.code });
+        // 関数型は Store 所有の type_arena へ直接読む（入力バッファを借用しない）。
+        const f = try readFunc(s.type_arena.allocator(), r);
+        try s.funcs.append(alloc, .{ .type = f.type, .code = f.code });
     }
 
     const mems_len = try r.int(u32);
@@ -447,8 +575,8 @@ fn readStoreBody(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeErr
     }
 }
 
-fn readFunc(r: *Reader) DeserializeError!store.FuncInst {
-    const ft = try readFuncType(r);
+fn readFunc(a: std.mem.Allocator, r: *Reader) DeserializeError!store.FuncInst {
+    const ft = try readFuncType(a, r);
     const tag = try r.byte();
     const code = switch (tag) {
         CODE_WASM => store.Code{ .wasm = .{ .module = try r.int(u32), .func = try r.int(u32) } },
@@ -458,17 +586,16 @@ fn readFunc(r: *Reader) DeserializeError!store.FuncInst {
     return .{ .type = ft, .code = code };
 }
 
-fn readFuncType(r: *Reader) DeserializeError!module.FuncType {
-    const params_len = try r.int(u32);
-    const params_bytes = try r.take(@intCast(params_len));
-    for (params_bytes) |b| _ = try decodeValType(b);
-    const results_len = try r.int(u32);
-    const results_bytes = try r.take(@intCast(results_len));
-    for (results_bytes) |b| _ = try decodeValType(b);
-    return .{
-        .params = std.mem.bytesAsSlice(ValType, params_bytes),
-        .results = std.mem.bytesAsSlice(ValType, results_bytes),
-    };
+fn readFuncType(a: std.mem.Allocator, r: *Reader) DeserializeError!module.FuncType {
+    const params_len = try r.count();
+    const params = try a.alloc(ValType, params_len);
+    errdefer a.free(params);
+    for (params) |*p| p.* = try readValType(r);
+    const results_len = try r.count();
+    const results = try a.alloc(ValType, results_len);
+    errdefer a.free(results);
+    for (results) |*p| p.* = try readValType(r);
+    return .{ .params = params, .results = results };
 }
 
 fn readLimits(r: *Reader) DeserializeError!module.Limits {
@@ -493,15 +620,15 @@ fn readGlobal(r: *Reader) DeserializeError!store.GlobalInst {
 fn readValue(r: *Reader) DeserializeError!Value {
     const tag = try r.byte();
     return switch (tag) {
-        @intFromEnum(ValType.i32) => Value{ .i32 = try r.int(i32) },
-        @intFromEnum(ValType.i64) => Value{ .i64 = try r.int(i64) },
-        @intFromEnum(ValType.f32) => Value{ .f32 = @bitCast(try r.int(u32)) },
-        @intFromEnum(ValType.f64) => Value{ .f64 = @bitCast(try r.int(u64)) },
-        @intFromEnum(ValType.funcref) => Value{ .funcref = if (try r.boolean()) try r.int(u32) else null },
+        @intFromEnum(ValueTag.i32) => Value{ .i32 = try r.int(i32) },
+        @intFromEnum(ValueTag.i64) => Value{ .i64 = try r.int(i64) },
+        @intFromEnum(ValueTag.f32) => Value{ .f32 = @bitCast(try r.int(u32)) },
+        @intFromEnum(ValueTag.f64) => Value{ .f64 = @bitCast(try r.int(u64)) },
+        @intFromEnum(ValueTag.funcref) => Value{ .funcref = if (try r.boolean()) try r.int(u32) else null },
         // externref は直列化されない（writeValue が error を返す）ため、
         // snapshot 中に externref が現れたら不正入力とみなす。
-        @intFromEnum(ValType.externref) => error.InvalidValType,
-        @intFromEnum(ValType.v128) => blk: {
+        @intFromEnum(ValueTag.externref) => error.InvalidValType,
+        @intFromEnum(ValueTag.v128) => blk: {
             const bytes = try r.take(16);
             var v: [16]u8 = undefined;
             @memcpy(&v, bytes);
@@ -512,23 +639,26 @@ fn readValue(r: *Reader) DeserializeError!Value {
 }
 
 fn readTable(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
-    const elem_type = try decodeValType(try r.byte());
+    const elem_type = try readValType(r);
     const limits = try readLimits(r);
     const len = try r.count();
-    switch (elem_type) {
-        .funcref => {
-            const elements = try alloc.alloc(?store.FuncAddr, len);
-            errdefer alloc.free(elements);
-            for (elements) |*e| {
-                e.* = if (try r.boolean()) try r.int(u32) else null;
-            }
-            try s.tables.append(alloc, .{
-                .type = .{ .elem_type = .funcref, .limits = limits },
-                .elements = .{ .funcs = elements },
-            });
-        },
+    const is_extern_table = switch (elem_type) {
+        .ref => |rt| std.meta.activeTag(rt.heap_type) == .extern_ or std.meta.activeTag(rt.heap_type) == .noextern,
+        else => true,
+    };
+    if (!is_extern_table) {
+        const elements = try alloc.alloc(?store.FuncAddr, len);
+        errdefer alloc.free(elements);
+        for (elements) |*e| {
+            e.* = if (try r.boolean()) try r.int(u32) else null;
+        }
+        try s.tables.append(alloc, .{
+            .type = .{ .elem_type = elem_type, .limits = limits },
+            .elements = .{ .funcs = elements },
+        });
+    } else {
         // externref テーブルは直列化されない（writeTable が error を返す）。
-        else => return error.InvalidValType,
+        return error.InvalidValType;
     }
 }
 
@@ -561,7 +691,7 @@ fn writeU32Slice(w: *Writer, s: []const u32) std.mem.Allocator.Error!void {
 }
 
 fn writeGlobalType(w: *Writer, g: module.GlobalType) std.mem.Allocator.Error!void {
-    try w.byte(@intFromEnum(g.val_type));
+    try writeValType(w, g.val_type);
     try w.byte(@intFromBool(g.mutable));
 }
 
@@ -573,7 +703,7 @@ fn writeImportDesc(w: *Writer, d: module.ImportDesc) std.mem.Allocator.Error!voi
         },
         .table => |tt| {
             try w.byte(IMPORT_TABLE);
-            try w.byte(@intFromEnum(tt.elem_type));
+            try writeValType(w, tt.elem_type);
             try writeLimits(w, tt.limits);
         },
         .mem => |mt| {
@@ -631,7 +761,13 @@ fn writeExtern(w: *Writer, e: instance.Extern) std.mem.Allocator.Error!void {
 
 fn writeModuleBody(w: *Writer, m: *const Module) std.mem.Allocator.Error!void {
     try w.int(u32, @intCast(m.types.len));
-    for (m.types) |t| try writeFuncType(w, t);
+    for (m.types) |t| try writeSubType(w, t);
+
+    try w.int(u32, @intCast(m.rec_groups.len));
+    for (m.rec_groups) |g| {
+        try w.int(u32, g.start);
+        try w.int(u32, g.count);
+    }
 
     try w.int(u32, @intCast(m.imports.len));
     for (m.imports) |im| {
@@ -644,7 +780,7 @@ fn writeModuleBody(w: *Writer, m: *const Module) std.mem.Allocator.Error!void {
 
     try w.int(u32, @intCast(m.tables.len));
     for (m.tables) |t| {
-        try w.byte(@intFromEnum(t.elem_type));
+        try writeValType(w, t.elem_type);
         try writeLimits(w, t.limits);
     }
 
@@ -675,7 +811,7 @@ fn writeModuleBody(w: *Writer, m: *const Module) std.mem.Allocator.Error!void {
         try w.int(u32, @intCast(bd.locals.len));
         for (bd.locals) |ld| {
             try w.int(u32, ld.count);
-            try w.byte(@intFromEnum(ld.val_type));
+            try writeValType(w, ld.val_type);
         }
         try writeBlob(w, bd.code);
     }
@@ -780,26 +916,43 @@ fn readStrSlice(a: std.mem.Allocator, r: *Reader) DeserializeError![]const []con
     return arr;
 }
 
-/// FuncType を `a` が所有するスライスとして読む（借用せず複製する）。
-fn readFuncTypeOwned(a: std.mem.Allocator, r: *Reader) DeserializeError!module.FuncType {
-    const params = try a.alloc(ValType, try r.count());
-    errdefer a.free(params);
-    for (params) |*p| p.* = try decodeValType(try r.byte());
-    const results = try a.alloc(ValType, try r.count());
-    errdefer a.free(results);
-    for (results) |*p| p.* = try decodeValType(try r.byte());
-    return .{ .params = params, .results = results };
+/// SubType を `a` が所有するスライスとして読む（借用せず複製する）。
+fn readSubTypeOwned(a: std.mem.Allocator, r: *Reader) DeserializeError!module.SubType {
+    const final = try r.boolean();
+    const supertypes = try readU32Slice(a, r);
+    const composite: module.CompositeType = switch (try r.byte()) {
+        0 => .{ .func = try readFuncType(a, r) },
+        1 => blk: {
+            const n = try r.count();
+            const fields = try a.alloc(module.FieldType, n);
+            for (fields) |*f| f.* = try readFieldType(r);
+            break :blk .{ .struct_ = .{ .fields = fields } };
+        },
+        2 => .{ .array = .{ .field = try readFieldType(r) } },
+        else => return error.InvalidValType,
+    };
+    return .{ .final = final, .supertypes = supertypes, .composite = composite };
+}
+
+fn readFieldType(r: *Reader) DeserializeError!module.FieldType {
+    const storage: module.StorageType = switch (try r.byte()) {
+        0 => .i8,
+        1 => .i16,
+        2 => .{ .val = try readValType(r) },
+        else => return error.InvalidValType,
+    };
+    return .{ .storage = storage, .mutable = try r.boolean() };
 }
 
 fn readGlobalType(r: *Reader) DeserializeError!module.GlobalType {
-    return .{ .val_type = try decodeValType(try r.byte()), .mutable = try r.boolean() };
+    return .{ .val_type = try readValType(r), .mutable = try r.boolean() };
 }
 
 fn readImportDesc(r: *Reader) DeserializeError!module.ImportDesc {
     return switch (try r.byte()) {
         IMPORT_FUNC => .{ .func = try r.int(u32) },
         IMPORT_TABLE => .{ .table = .{
-            .elem_type = try decodeValType(try r.byte()),
+            .elem_type = try readValType(r),
             .limits = try readLimits(r),
         } },
         IMPORT_MEM => .{ .mem = .{ .limits = try readLimits(r) } },
@@ -830,8 +983,14 @@ fn readExtern(r: *Reader) DeserializeError!instance.Extern {
 
 /// Module の全スライスを `a`（アリーナ）が所有する形で読む。
 fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
-    const types = try a.alloc(module.FuncType, try r.count());
-    for (types) |*t| t.* = try readFuncTypeOwned(a, r);
+    const types = try a.alloc(module.SubType, try r.count());
+    for (types) |*t| t.* = try readSubTypeOwned(a, r);
+
+    const rec_group_count = try r.count();
+    const rec_groups = try a.alloc(module.RecGroup, rec_group_count);
+    for (rec_groups) |*g| {
+        g.* = .{ .start = try r.int(u32), .count = try r.int(u32) };
+    }
 
     const imports = try a.alloc(module.Import, try r.count());
     for (imports) |*im| {
@@ -844,7 +1003,7 @@ fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
 
     const tables = try a.alloc(module.TableType, try r.count());
     for (tables) |*t| {
-        t.elem_type = try decodeValType(try r.byte());
+        t.elem_type = try readValType(r);
         t.limits = try readLimits(r);
     }
 
@@ -870,7 +1029,7 @@ fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
         const locals = try a.alloc(module.LocalDecl, try r.count());
         for (locals) |*ld| {
             ld.count = try r.int(u32);
-            ld.val_type = try decodeValType(try r.byte());
+            ld.val_type = try readValType(r);
         }
         bd.locals = locals;
         bd.code = try readBlob(a, r);
@@ -905,6 +1064,7 @@ fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
 
     return .{
         .types = types,
+        .rec_groups = rec_groups,
         .imports = imports,
         .funcs = funcs,
         .tables = tables,
@@ -1167,9 +1327,16 @@ fn validateEngine(s: *const Store, loaded: []const Loaded) DeserializeError!void
         // bodies と funcs は同数。
         if (m.bodies.len != m.funcs.len) return error.InvalidBodiesCount;
 
-        // 各定義関数の型インデックスが types の範囲内。
+        // 各定義関数の型インデックスが types の範囲内で、関数型を指す。
         for (m.funcs) |ti| {
             if (ti >= m.types.len) return error.InvalidTypeIndex;
+            if (!m.types[ti].isFunc()) return error.InvalidTypeIndex;
+        }
+
+        // 再帰グループの範囲が types に収まる。
+        for (m.rec_groups) |g| {
+            if (g.start > m.types.len) return error.InvalidTypeIndex;
+            if (g.count > m.types.len - g.start) return error.InvalidTypeIndex;
         }
 
         // マッピング配列長は「インポート数 + 定義数」と一致する。
@@ -1446,6 +1613,11 @@ test "deserialize rejects unsupported version" {
     @memcpy(bytes[magic.len .. magic.len + 4], &buf);
 
     try testing.expectError(error.UnsupportedVersion, deserializeStore(testing.allocator, bytes));
+
+    // 旧 v5（typed references 以前）も拒否する。
+    std.mem.writeInt(u32, &buf, 5, .little);
+    @memcpy(bytes[magic.len .. magic.len + 4], &buf);
+    try testing.expectError(error.UnsupportedVersion, deserializeStore(testing.allocator, bytes));
 }
 
 test "deserialize rejects truncation" {
@@ -1552,15 +1724,136 @@ test "unknown TLV section is skipped" {
 }
 
 test "decodeValType rejects invalid tags" {
-    try testing.expectEqual(ValType.i32, try decodeValType(0));
-    try testing.expectEqual(ValType.i64, try decodeValType(1));
-    try testing.expectEqual(ValType.f32, try decodeValType(2));
-    try testing.expectEqual(ValType.f64, try decodeValType(3));
-    try testing.expectEqual(ValType.funcref, try decodeValType(4));
-    try testing.expectEqual(ValType.externref, try decodeValType(5));
-    try testing.expectEqual(ValType.v128, try decodeValType(6));
-    try testing.expectError(error.InvalidValType, decodeValType(7));
-    try testing.expectError(error.InvalidValType, decodeValType(255));
+    const valid = [_]u8{ VT_I32, VT_I64, VT_F32, VT_F64, VT_FUNCREF, VT_EXTERNREF, VT_V128 };
+    const expect = [_]ValType{ .i32, .i64, .f32, .f64, ValType.funcref, ValType.externref, .v128 };
+    for (valid, expect) |b, t| {
+        var r = Reader{ .bytes = &.{b} };
+        try testing.expect(t.eql(try readValType(&r)));
+    }
+    var r7 = Reader{ .bytes = &.{ VT_REF, 0, 13 } };
+    try testing.expectError(error.InvalidValType, readValType(&r7));
+    var r8 = Reader{ .bytes = &.{VT_REF} };
+    try testing.expectError(error.Truncated, readValType(&r8));
+    var r255 = Reader{ .bytes = &.{255} };
+    try testing.expectError(error.InvalidValType, readValType(&r255));
+}
+
+test "ValType snapshot roundtrip with typed references" {
+    const types = [_]ValType{
+        .i32,
+        ValType.funcref,
+        ValType.externref,
+        .{ .ref = .{ .nullable = true, .heap_type = .any } },
+        .{ .ref = .{ .nullable = false, .heap_type = .struct_ } },
+        .{ .ref = .{ .nullable = false, .heap_type = .{ .type_idx = 42 } } },
+        .{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 7 } } },
+    };
+    for (types) |t| {
+        var list = std.ArrayList(u8).empty;
+        defer list.deinit(testing.allocator);
+        var w = Writer{ .alloc = testing.allocator, .list = &list };
+        try writeValType(&w, t);
+        var r = Reader{ .bytes = list.items };
+        const back = try readValType(&r);
+        try testing.expect(t.eql(back));
+        try testing.expectEqual(@as(usize, 0), r.remaining());
+    }
+}
+
+test "SubType snapshot roundtrip" {
+    const ref_any = ValType{ .ref = .{ .nullable = true, .heap_type = .any } };
+    const ref_idx = ValType{ .ref = .{ .nullable = false, .heap_type = .{ .type_idx = 5 } } };
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{ ref_any, .i32 }, .results = &.{ref_idx} } } },
+        .{ .final = false, .supertypes = &.{0}, .composite = .{ .struct_ = .{ .fields = &.{
+            .{ .storage = .i8, .mutable = true },
+            .{ .storage = .i16, .mutable = false },
+            .{ .storage = .{ .val = ref_idx }, .mutable = true },
+        } } } },
+        .{ .composite = .{ .array = .{ .field = .{ .storage = .i16, .mutable = true } } } },
+    };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (types) |t| {
+        var list = std.ArrayList(u8).empty;
+        defer list.deinit(testing.allocator);
+        var w = Writer{ .alloc = testing.allocator, .list = &list };
+        try writeSubType(&w, t);
+        var r = Reader{ .bytes = list.items };
+        const back = try readSubTypeOwned(arena.allocator(), &r);
+        try testing.expect(t.eql(back));
+        try testing.expectEqual(@as(usize, 0), r.remaining());
+    }
+}
+
+test "roundtrip store preserves typed references" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const ref_idx = ValType{ .ref = .{ .nullable = false, .heap_type = .{ .type_idx = 4 } } };
+    const ref_any = ValType{ .ref = .{ .nullable = true, .heap_type = .any } };
+    const ft = module.FuncType{ .params = &.{ ref_idx, ValType.funcref, ref_any }, .results = &.{ref_idx} };
+    _ = try s.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    const elem_type = ValType{ .ref = .{ .nullable = false, .heap_type = .func } };
+    _ = try s.allocateTable(.{ .elem_type = elem_type, .limits = .{ .min = 1, .max = null } });
+
+    const bytes = try serializeStore(testing.allocator, &s);
+    defer testing.allocator.free(bytes);
+    var d = try deserializeStore(testing.allocator, bytes);
+    defer d.deinit();
+
+    try testing.expect(s.funcs.items[0].type.eql(d.funcs.items[0].type));
+    try testing.expect(d.tables.items[0].type.elem_type.eql(elem_type));
+}
+
+test "module body roundtrip preserves rec groups and typed references" {
+    const ref_idx = ValType{ .ref = .{ .nullable = true, .heap_type = .{ .type_idx = 1 } } };
+    const types = [_]module.SubType{
+        .{ .composite = .{ .func = .{ .params = &.{ref_idx}, .results = &.{} } } },
+        .{
+            .final = false,
+            .supertypes = &.{0},
+            .composite = .{ .struct_ = .{ .fields = &.{.{ .storage = .{ .val = ref_idx }, .mutable = false }} } },
+        },
+        .{ .composite = .{ .array = .{ .field = .{ .storage = .i8, .mutable = true } } } },
+    };
+    const rec_groups = [_]module.RecGroup{
+        .{ .start = 0, .count = 1 },
+        .{ .start = 1, .count = 2 },
+    };
+    const m = Module{
+        .types = &types,
+        .rec_groups = &rec_groups,
+        .imports = &.{},
+        .funcs = &.{},
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .bodies = &.{},
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+
+    var list = std.ArrayList(u8).empty;
+    defer list.deinit(testing.allocator);
+    var w = Writer{ .alloc = testing.allocator, .list = &list };
+    try writeModuleBody(&w, &m);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var r = Reader{ .bytes = list.items };
+    const back = try readModuleBody(arena.allocator(), &r);
+
+    try testing.expectEqual(@as(usize, 3), back.types.len);
+    for (types, back.types) |a, b| try testing.expect(a.eql(b));
+    try testing.expectEqual(@as(usize, 2), back.rec_groups.len);
+    try testing.expectEqual(rec_groups[0], back.rec_groups[0]);
+    try testing.expectEqual(rec_groups[1], back.rec_groups[1]);
+    try testing.expectEqual(@as(usize, 0), r.remaining());
 }
 
 test "readValue rejects invalid tag" {
@@ -1569,14 +1862,14 @@ test "readValue rejects invalid tag" {
 }
 
 test "readValue rejects externref tag" {
-    var r = Reader{ .bytes = &.{@intFromEnum(ValType.externref)} };
+    var r = Reader{ .bytes = &.{@intFromEnum(ValueTag.externref)} };
     try testing.expectError(error.InvalidValType, readValue(&r));
 }
 
 test "readFunc rejects invalid code tag" {
     // 空の func type（params_len=0, results_len=0）+ 不正な code タグ。
     var r = Reader{ .bytes = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 2 } };
-    try testing.expectError(error.InvalidCodeTag, readFunc(&r));
+    try testing.expectError(error.InvalidCodeTag, readFunc(testing.allocator, &r));
 }
 
 /// テスト用に「func×2（wasm 1 + host 1）・mem・global・table」を持つ Store と、
@@ -1598,8 +1891,8 @@ fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded:
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const types = try a.alloc(module.FuncType, 1);
-    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const types = try a.alloc(module.SubType, 1);
+    types[0] = .{ .composite = .{ .func = .{ .params = &.{}, .results = &.{.i32} } } };
     const funcs = try a.alloc(u32, 1);
     funcs[0] = 0;
     const tables = try a.alloc(module.TableType, 1);
@@ -1852,6 +2145,32 @@ test "validateEngine accepts a grown memory" {
     // memory.grow 後は data.len > min * PAGE_SIZE となる。これは合法。
     _ = try sample.store.growMem(0, 1);
     try validateEngine(&sample.store, &loaded);
+}
+
+test "validateEngine rejects non-function type index and invalid rec groups" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var loaded = [_]Loaded{sample.loaded};
+    const orig_types = loaded[0].module.types;
+
+    // 定義関数の型インデックスが struct 型を指す。
+    const struct_types = [_]module.SubType{.{ .composite = .{ .struct_ = .{ .fields = &.{} } } }};
+    loaded[0].module.types = &struct_types;
+    try testing.expectError(error.InvalidTypeIndex, validateEngine(&sample.store, &loaded));
+    loaded[0].module.types = orig_types;
+
+    // 再帰グループの範囲が types.len を超える。
+    const bad_start = [_]module.RecGroup{.{ .start = 1, .count = 1 }};
+    loaded[0].module.rec_groups = &bad_start;
+    try testing.expectError(error.InvalidTypeIndex, validateEngine(&sample.store, &loaded));
+
+    const bad_count = [_]module.RecGroup{.{ .start = 0, .count = 2 }};
+    loaded[0].module.rec_groups = &bad_count;
+    try testing.expectError(error.InvalidTypeIndex, validateEngine(&sample.store, &loaded));
 }
 
 test "validateExtern rejects out-of-range addresses" {
