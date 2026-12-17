@@ -154,9 +154,22 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    const state_wasm = b.addExecutable(.{
+        .name = "state",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("testdata/state.zig"),
+            .target = wasi_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    // wasm は明示的にエクスポートするシンボルを指定しないと関数が
+    // エクスポートされない（export fn / @export だけでは不十分）。
+    state_wasm.root_module.export_symbol_names = &.{ "bump", "tick" };
+
     // コンパイル済み wasm のパスを統合テストへ渡す。
     const opts = b.addOptions();
     opts.addOptionPath("hw_wasm_path", hw_wasm.getEmittedBin());
+    opts.addOptionPath("state_wasm_path", state_wasm.getEmittedBin());
 
     const integration_mod = b.createModule(.{
         .root_source_file = b.path("test/integration.zig"),

@@ -2,10 +2,14 @@ const std = @import("std");
 const store = @import("store.zig");
 const module = @import("module.zig");
 const value = @import("value.zig");
+const instance = @import("instance.zig");
+const wasi = @import("wasi.zig");
 
 const Store = store.Store;
 const ValType = value.ValType;
 const Value = value.Value;
+const Module = module.Module;
+const Instance = instance.Instance;
 
 /// このエンジンバージョンを表す semver 文字列。snapshot ヘッダに埋め込む。
 /// `build.zig.zon` の `.version` と手動で同期する（現段階では注入しない）。
@@ -25,6 +29,23 @@ const SECTION_ENGINE_VERSION: u8 = 1;
 const CODE_WASM: u8 = 0;
 const CODE_HOST: u8 = 1;
 
+/// ImportDesc / ExportDesc / Extern の union タグ。宣言順と一致させる
+/// （roundtrip テストが不一致を検出する）。
+const IMPORT_FUNC: u8 = 0;
+const IMPORT_TABLE: u8 = 1;
+const IMPORT_MEM: u8 = 2;
+const IMPORT_GLOBAL: u8 = 3;
+
+const EXPORT_FUNC: u8 = 0;
+const EXPORT_TABLE: u8 = 1;
+const EXPORT_MEM: u8 = 2;
+const EXPORT_GLOBAL: u8 = 3;
+
+const EXTERN_FUNC: u8 = 0;
+const EXTERN_MEM: u8 = 1;
+const EXTERN_GLOBAL: u8 = 2;
+const EXTERN_TABLE: u8 = 3;
+
 /// デシリアライズのエラー。入力は「信用できないバイト列」として扱い、
 /// 不正があれば error を返す（panic しない）。
 pub const DeserializeError = error{
@@ -35,41 +56,84 @@ pub const DeserializeError = error{
     InvalidValType,
     InvalidCodeTag,
     InvalidBool,
+    InvalidImportTag,
+    InvalidExportTag,
+    InvalidExternTag,
+    /// Module.funcs の型インデックスが types の範囲外。
+    InvalidTypeIndex,
+    /// Module.bodies と funcs の個数が一致しない。
+    InvalidBodiesCount,
+    /// Instance のマッピング配列長が Module の宣言と矛盾する。
+    InvalidMappingLength,
+    /// エクスポート値・start が指す Store アドレスが範囲外。
+    InvalidAddress,
+    /// FuncInst.code.wasm.module が loaded の範囲外。
+    InvalidModuleIndex,
+    /// FuncInst.code.wasm.func が Module.funcs の範囲外。
+    InvalidFunctionIndex,
+    /// FuncInst.code.host が host 関数レジストリの範囲外。
+    InvalidHostIndex,
     TrailingData,
 };
 
 /// `Store` を snapshot バイト列へ直列化する。返り値は呼び出し側が解放する。
 pub fn serializeStore(alloc: std.mem.Allocator, s: *const Store) std.mem.Allocator.Error![]u8 {
+    const header = try buildHeader(alloc);
+    defer alloc.free(header);
+
+    var payload = std.ArrayList(u8).empty;
+    defer payload.deinit(alloc);
+    var pw = Writer{ .alloc = alloc, .list = &payload };
+    try writeStoreBody(&pw, s);
+
+    return assembleSnapshot(alloc, header, payload.items);
+}
+
+/// snapshot バイト列から `Store` を復元する。返り値は `Store.deinit` で解放する。
+pub fn deserializeStore(alloc: std.mem.Allocator, bytes: []const u8) DeserializeError!Store {
+    const parsed = try parseSnapshot(bytes);
+    var pr = Reader{ .bytes = parsed.payload };
+
+    var s = Store.init(alloc);
+    errdefer s.deinit();
+    try readStoreBody(alloc, &pr, &s);
+    if (pr.remaining() != 0) return error.TrailingData;
+
+    return s;
+}
+
+/// ヘッダ（TLV セクション列）を組み立てる。返り値は呼び出し側が解放する。
+fn buildHeader(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    var header = std.ArrayList(u8).empty;
+    errdefer header.deinit(alloc);
+    var hw = Writer{ .alloc = alloc, .list = &header };
+    try writeSection(&hw, SECTION_ENGINE_VERSION, engine_version);
+    return header.toOwnedSlice(alloc);
+}
+
+/// マジック + フォーマット版 + ヘッダ + payload を一つのバイト列に組み立てる。
+fn assembleSnapshot(alloc: std.mem.Allocator, header: []const u8, payload: []const u8) std.mem.Allocator.Error![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(alloc);
     var w = Writer{ .alloc = alloc, .list = &out };
 
     try w.bytes(magic);
     try w.int(u32, format_version);
-
-    // ヘッダ（TLV セクション列）を先に組み立て、その長さを書く。
-    var header = std.ArrayList(u8).empty;
-    defer header.deinit(alloc);
-    var hw = Writer{ .alloc = alloc, .list = &header };
-    try writeSection(&hw, SECTION_ENGINE_VERSION, engine_version);
-
-    try w.int(u32, @intCast(header.items.len));
-    try w.bytes(header.items);
-
-    // payload（Store 本体）を先に組み立て、その全長を書く。
-    var payload = std.ArrayList(u8).empty;
-    defer payload.deinit(alloc);
-    var pw = Writer{ .alloc = alloc, .list = &payload };
-    try writeStoreBody(&pw, s);
-
-    try w.int(u64, @intCast(payload.items.len));
-    try w.bytes(payload.items);
+    try w.int(u32, @intCast(header.len));
+    try w.bytes(header);
+    try w.int(u64, @intCast(payload.len));
+    try w.bytes(payload);
 
     return out.toOwnedSlice(alloc);
 }
 
-/// snapshot バイト列から `Store` を復元する。返り値は `Store.deinit` で解放する。
-pub fn deserializeStore(alloc: std.mem.Allocator, bytes: []const u8) DeserializeError!Store {
+const Parsed = struct {
+    header: []const u8,
+    payload: []const u8,
+};
+
+/// マジック・フォーマット版・ヘッダ・payload を検証して切り分ける。
+fn parseSnapshot(bytes: []const u8) DeserializeError!Parsed {
     var r = Reader{ .bytes = bytes };
 
     const m = try r.take(magic.len);
@@ -87,13 +151,7 @@ pub fn deserializeStore(alloc: std.mem.Allocator, bytes: []const u8) Deserialize
     const payload = try r.take(payload_len_usize);
     if (r.remaining() != 0) return error.TrailingData;
 
-    var pr = Reader{ .bytes = payload };
-    var s = Store.init(alloc);
-    errdefer s.deinit();
-    try readStoreBody(alloc, &pr, &s);
-    if (pr.remaining() != 0) return error.TrailingData;
-
-    return s;
+    return .{ .header = header, .payload = payload };
 }
 
 // ---- 書き込み補助 ---------------------------------------------------------
@@ -235,6 +293,20 @@ const Reader = struct {
         return s;
     }
 
+    /// リスト要素数（u32）を読む。巨大な count による過剰割り当て（増幅）を
+    /// 防ぐため、残りバイト数を超える要素数は拒否する（各要素は 1 バイト以上）。
+    fn count(self: *Reader) DeserializeError!usize {
+        const n: usize = @intCast(try self.int(u32));
+        if (n > self.remaining()) return error.Truncated;
+        return n;
+    }
+
+    /// バイト長（u64）を読む。
+    fn takeLen(self: *Reader) DeserializeError!usize {
+        const v = try self.int(u64);
+        return std.math.cast(usize, v) orelse return error.Truncated;
+    }
+
     fn boolean(self: *Reader) DeserializeError!bool {
         return switch (try self.byte()) {
             0 => false,
@@ -349,13 +421,659 @@ fn readValue(r: *Reader) DeserializeError!Value {
 
 fn readTable(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
     const limits = try readLimits(r);
-    const len = try r.int(u32);
-    const elements = try alloc.alloc(?store.FuncAddr, @intCast(len));
+    const len = try r.count();
+    const elements = try alloc.alloc(?store.FuncAddr, len);
     errdefer alloc.free(elements);
     for (elements) |*e| {
         e.* = if (try r.boolean()) try r.int(u32) else null;
     }
     try s.tables.append(alloc, .{ .type = .{ .limits = limits }, .elements = elements });
+}
+
+// ---- Module / Instance / WasiCtx の直列化 ---------------------------------
+
+/// 長さ付きバイト列（文字列・生バイト列の両方に使う）。
+fn writeBlob(w: *Writer, b: []const u8) std.mem.Allocator.Error!void {
+    try w.int(u32, @intCast(b.len));
+    try w.bytes(b);
+}
+
+/// u32 の列（count + 要素列）。
+fn writeU32Slice(w: *Writer, s: []const u32) std.mem.Allocator.Error!void {
+    try w.int(u32, @intCast(s.len));
+    for (s) |x| try w.int(u32, x);
+}
+
+fn writeGlobalType(w: *Writer, g: module.GlobalType) std.mem.Allocator.Error!void {
+    try w.byte(@intFromEnum(g.val_type));
+    try w.byte(@intFromBool(g.mutable));
+}
+
+fn writeImportDesc(w: *Writer, d: module.ImportDesc) std.mem.Allocator.Error!void {
+    switch (d) {
+        .func => |t| {
+            try w.byte(IMPORT_FUNC);
+            try w.int(u32, t);
+        },
+        .table => |tt| {
+            try w.byte(IMPORT_TABLE);
+            try writeLimits(w, tt.limits);
+        },
+        .mem => |mt| {
+            try w.byte(IMPORT_MEM);
+            try writeLimits(w, mt.limits);
+        },
+        .global => |gt| {
+            try w.byte(IMPORT_GLOBAL);
+            try writeGlobalType(w, gt);
+        },
+    }
+}
+
+fn writeExportDesc(w: *Writer, d: module.ExportDesc) std.mem.Allocator.Error!void {
+    switch (d) {
+        .func => |i| {
+            try w.byte(EXPORT_FUNC);
+            try w.int(u32, i);
+        },
+        .table => |i| {
+            try w.byte(EXPORT_TABLE);
+            try w.int(u32, i);
+        },
+        .mem => |i| {
+            try w.byte(EXPORT_MEM);
+            try w.int(u32, i);
+        },
+        .global => |i| {
+            try w.byte(EXPORT_GLOBAL);
+            try w.int(u32, i);
+        },
+    }
+}
+
+fn writeExtern(w: *Writer, e: instance.Extern) std.mem.Allocator.Error!void {
+    switch (e) {
+        .func => |a| {
+            try w.byte(EXTERN_FUNC);
+            try w.int(u32, a);
+        },
+        .mem => |a| {
+            try w.byte(EXTERN_MEM);
+            try w.int(u32, a);
+        },
+        .global => |a| {
+            try w.byte(EXTERN_GLOBAL);
+            try w.int(u32, a);
+        },
+        .table => |a| {
+            try w.byte(EXTERN_TABLE);
+            try w.int(u32, a);
+        },
+    }
+}
+
+fn writeModuleBody(w: *Writer, m: *const Module) std.mem.Allocator.Error!void {
+    try w.int(u32, @intCast(m.types.len));
+    for (m.types) |t| try writeFuncType(w, t);
+
+    try w.int(u32, @intCast(m.imports.len));
+    for (m.imports) |im| {
+        try writeBlob(w, im.module);
+        try writeBlob(w, im.name);
+        try writeImportDesc(w, im.desc);
+    }
+
+    try writeU32Slice(w, m.funcs);
+
+    try w.int(u32, @intCast(m.tables.len));
+    for (m.tables) |t| try writeLimits(w, t.limits);
+
+    try w.int(u32, @intCast(m.mems.len));
+    for (m.mems) |mt| try writeLimits(w, mt.limits);
+
+    try w.int(u32, @intCast(m.globals.len));
+    for (m.globals) |g| {
+        try writeGlobalType(w, g.type);
+        try writeBlob(w, g.init);
+    }
+
+    try w.int(u32, @intCast(m.exports.len));
+    for (m.exports) |e| {
+        try writeBlob(w, e.name);
+        try writeExportDesc(w, e.desc);
+    }
+
+    if (m.start) |s| {
+        try w.byte(1);
+        try w.int(u32, s);
+    } else {
+        try w.byte(0);
+    }
+
+    try w.int(u32, @intCast(m.bodies.len));
+    for (m.bodies) |bd| {
+        try w.int(u32, @intCast(bd.locals.len));
+        for (bd.locals) |ld| {
+            try w.int(u32, ld.count);
+            try w.byte(@intFromEnum(ld.val_type));
+        }
+        try writeBlob(w, bd.code);
+    }
+
+    try w.int(u32, @intCast(m.elems.len));
+    for (m.elems) |e| {
+        try writeBlob(w, e.offset);
+        try writeU32Slice(w, e.funcs);
+    }
+
+    try w.int(u32, @intCast(m.data.len));
+    for (m.data) |d| {
+        try writeBlob(w, d.offset);
+        try writeBlob(w, d.bytes);
+    }
+}
+
+/// Instance の解決済みマッピング・exports・start を書く。
+/// エクスポートの name は Module.exports から復元できるため、値のみ書く。
+fn writeInstanceBody(w: *Writer, inst: *const Instance) std.mem.Allocator.Error!void {
+    try writeU32Slice(w, inst.funcs);
+    try writeU32Slice(w, inst.mems);
+    try writeU32Slice(w, inst.globals);
+    try writeU32Slice(w, inst.tables);
+
+    try w.int(u32, @intCast(inst.exports.len));
+    for (inst.exports) |e| try writeExtern(w, e.value);
+
+    if (inst.start) |s| {
+        try w.byte(1);
+        try w.int(u32, s);
+    } else {
+        try w.byte(0);
+    }
+}
+
+fn writeWasiBody(w: *Writer, ctx: *const wasi.WasiCtx) std.mem.Allocator.Error!void {
+    try w.int(u32, @intCast(ctx.args.len));
+    for (ctx.args) |a| try writeBlob(w, a);
+
+    try w.int(u32, @intCast(ctx.environ.len));
+    for (ctx.environ) |e| try writeBlob(w, e);
+
+    try writeBlob(w, ctx.stdout.items);
+    try writeBlob(w, ctx.stderr.items);
+
+    if (ctx.exit_code) |c| {
+        try w.byte(1);
+        try w.int(u32, c);
+    } else {
+        try w.byte(0);
+    }
+
+    for (ctx.prng.s) |x| try w.int(u64, x);
+}
+
+// ---- Module / Instance / WasiCtx の復元 ----------------------------------
+
+/// 長さ付きバイト列を読み、`a` が所有するスライスへ複製する。
+fn readBlob(a: std.mem.Allocator, r: *Reader) DeserializeError![]u8 {
+    return a.dupe(u8, try r.take(try r.count()));
+}
+
+/// u32 の列（count + 要素列）を `a` が所有するスライスとして読む。
+fn readU32Slice(a: std.mem.Allocator, r: *Reader) DeserializeError![]u32 {
+    const n = try r.count();
+    const s = try a.alloc(u32, n);
+    errdefer a.free(s);
+    for (s) |*x| x.* = try r.int(u32);
+    return s;
+}
+
+/// 文字列の列（count + 各文字列）を `a` が所有する形で読む。
+fn readStrSlice(a: std.mem.Allocator, r: *Reader) DeserializeError![]const []const u8 {
+    const n = try r.count();
+    const arr = try a.alloc([]const u8, n);
+    errdefer a.free(arr);
+    for (arr) |*s| s.* = try readBlob(a, r);
+    return arr;
+}
+
+/// FuncType を `a` が所有するスライスとして読む（借用せず複製する）。
+fn readFuncTypeOwned(a: std.mem.Allocator, r: *Reader) DeserializeError!module.FuncType {
+    const params = try a.alloc(ValType, try r.count());
+    errdefer a.free(params);
+    for (params) |*p| p.* = try decodeValType(try r.byte());
+    const results = try a.alloc(ValType, try r.count());
+    errdefer a.free(results);
+    for (results) |*p| p.* = try decodeValType(try r.byte());
+    return .{ .params = params, .results = results };
+}
+
+fn readGlobalType(r: *Reader) DeserializeError!module.GlobalType {
+    return .{ .val_type = try decodeValType(try r.byte()), .mutable = try r.boolean() };
+}
+
+fn readImportDesc(r: *Reader) DeserializeError!module.ImportDesc {
+    return switch (try r.byte()) {
+        IMPORT_FUNC => .{ .func = try r.int(u32) },
+        IMPORT_TABLE => .{ .table = .{ .limits = try readLimits(r) } },
+        IMPORT_MEM => .{ .mem = .{ .limits = try readLimits(r) } },
+        IMPORT_GLOBAL => .{ .global = try readGlobalType(r) },
+        else => error.InvalidImportTag,
+    };
+}
+
+fn readExportDesc(r: *Reader) DeserializeError!module.ExportDesc {
+    return switch (try r.byte()) {
+        EXPORT_FUNC => .{ .func = try r.int(u32) },
+        EXPORT_TABLE => .{ .table = try r.int(u32) },
+        EXPORT_MEM => .{ .mem = try r.int(u32) },
+        EXPORT_GLOBAL => .{ .global = try r.int(u32) },
+        else => error.InvalidExportTag,
+    };
+}
+
+fn readExtern(r: *Reader) DeserializeError!instance.Extern {
+    return switch (try r.byte()) {
+        EXTERN_FUNC => .{ .func = try r.int(u32) },
+        EXTERN_MEM => .{ .mem = try r.int(u32) },
+        EXTERN_GLOBAL => .{ .global = try r.int(u32) },
+        EXTERN_TABLE => .{ .table = try r.int(u32) },
+        else => error.InvalidExternTag,
+    };
+}
+
+/// Module の全スライスを `a`（アリーナ）が所有する形で読む。
+fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
+    const types = try a.alloc(module.FuncType, try r.count());
+    for (types) |*t| t.* = try readFuncTypeOwned(a, r);
+
+    const imports = try a.alloc(module.Import, try r.count());
+    for (imports) |*im| {
+        im.module = try readBlob(a, r);
+        im.name = try readBlob(a, r);
+        im.desc = try readImportDesc(r);
+    }
+
+    const funcs = try readU32Slice(a, r);
+
+    const tables = try a.alloc(module.TableType, try r.count());
+    for (tables) |*t| t.limits = try readLimits(r);
+
+    const mems = try a.alloc(module.MemType, try r.count());
+    for (mems) |*m| m.limits = try readLimits(r);
+
+    const globals = try a.alloc(module.Global, try r.count());
+    for (globals) |*g| {
+        g.type = try readGlobalType(r);
+        g.init = try readBlob(a, r);
+    }
+
+    const exports = try a.alloc(module.Export, try r.count());
+    for (exports) |*e| {
+        e.name = try readBlob(a, r);
+        e.desc = try readExportDesc(r);
+    }
+
+    const start = if (try r.boolean()) try r.int(u32) else null;
+
+    const bodies = try a.alloc(module.FunctionBody, try r.count());
+    for (bodies) |*bd| {
+        const locals = try a.alloc(module.LocalDecl, try r.count());
+        for (locals) |*ld| {
+            ld.count = try r.int(u32);
+            ld.val_type = try decodeValType(try r.byte());
+        }
+        bd.locals = locals;
+        bd.code = try readBlob(a, r);
+    }
+
+    const elems = try a.alloc(module.Elem, try r.count());
+    for (elems) |*e| {
+        e.offset = try readBlob(a, r);
+        e.funcs = try readU32Slice(a, r);
+    }
+
+    const data = try a.alloc(module.Data, try r.count());
+    for (data) |*d| {
+        d.offset = try readBlob(a, r);
+        d.bytes = try readBlob(a, r);
+    }
+
+    return .{
+        .types = types,
+        .imports = imports,
+        .funcs = funcs,
+        .tables = tables,
+        .mems = mems,
+        .globals = globals,
+        .exports = exports,
+        .start = start,
+        .bodies = bodies,
+        .elems = elems,
+        .data = data,
+    };
+}
+
+/// Instance を `alloc` 所有のマッピング配列として読む。
+/// エクスポート名は `m.exports` から借用する（instantiate と同じ所有関係）。
+fn readInstanceBody(alloc: std.mem.Allocator, r: *Reader, m: *const Module) DeserializeError!Instance {
+    const funcs = try readU32Slice(alloc, r);
+    errdefer alloc.free(funcs);
+    const mems = try readU32Slice(alloc, r);
+    errdefer alloc.free(mems);
+    const globals = try readU32Slice(alloc, r);
+    errdefer alloc.free(globals);
+    const tables = try readU32Slice(alloc, r);
+    errdefer alloc.free(tables);
+
+    const exports = try alloc.alloc(instance.ExportInst, try r.count());
+    errdefer alloc.free(exports);
+    if (exports.len != m.exports.len) return error.InvalidMappingLength;
+    for (exports, m.exports) |*e, me| {
+        e.* = .{ .name = me.name, .value = try readExtern(r) };
+    }
+
+    const start = if (try r.boolean()) try r.int(u32) else null;
+
+    return .{
+        .funcs = funcs,
+        .mems = mems,
+        .globals = globals,
+        .tables = tables,
+        .exports = exports,
+        .start = start,
+    };
+}
+
+/// WasiCtx の復元に必要な状態。args/environ は `resume_arena` が所有し、
+/// stdout/stderr は `alloc` が所有する。
+const WasiData = struct {
+    args: []const []const u8,
+    environ: []const []const u8,
+    stdout: []u8,
+    stderr: []u8,
+    exit_code: ?u32,
+    prng_s: [4]u64,
+};
+
+fn readWasiBody(alloc: std.mem.Allocator, resume_arena: *std.heap.ArenaAllocator, r: *Reader) DeserializeError!WasiData {
+    const a = resume_arena.allocator();
+    const args = try readStrSlice(a, r);
+    const environ = try readStrSlice(a, r);
+
+    const stdout = try readBlob(alloc, r);
+    errdefer alloc.free(stdout);
+    const stderr = try readBlob(alloc, r);
+    errdefer alloc.free(stderr);
+
+    const exit_code = if (try r.boolean()) try r.int(u32) else null;
+
+    var prng_s: [4]u64 = undefined;
+    for (&prng_s) |*x| x.* = try r.int(u64);
+
+    return .{
+        .args = args,
+        .environ = environ,
+        .stdout = stdout,
+        .stderr = stderr,
+        .exit_code = exit_code,
+        .prng_s = prng_s,
+    };
+}
+
+/// 1 モジュール分（module + instance）を読み、所有権ごと返す。
+fn readLoaded(alloc: std.mem.Allocator, r: *Reader) DeserializeError!Loaded {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer arena.deinit();
+
+    const module_len = try r.takeLen();
+    var mr = Reader{ .bytes = try r.take(module_len) };
+    const m = try readModuleBody(arena.allocator(), &mr);
+    if (mr.remaining() != 0) return error.TrailingData;
+
+    const instance_len = try r.takeLen();
+    var ir = Reader{ .bytes = try r.take(instance_len) };
+    var inst = try readInstanceBody(alloc, &ir, &m);
+    errdefer inst.deinit(alloc);
+    if (ir.remaining() != 0) return error.TrailingData;
+
+    return .{ .arena = arena, .module = m, .instance = inst };
+}
+
+// ---- Engine レベルの snapshot / resume -----------------------------------
+
+/// 読み込み済みモジュール 1 つ分（デコード結果と解決済みインスタンス）。
+pub const Loaded = struct {
+    arena: std.heap.ArenaAllocator,
+    module: Module,
+    instance: Instance,
+};
+
+/// `deserializeEngine` の復元結果。全メモリを所有し、`deinit` で解放する。
+/// Engine へムーブする際は `deinit` を呼ばないこと（所有権が移る）。
+pub const EngineSnapshot = struct {
+    alloc: std.mem.Allocator,
+    store: Store,
+    loaded: std.ArrayList(Loaded),
+    /// args/environ を所有するアリーナ。
+    resume_arena: std.heap.ArenaAllocator,
+    args: []const []const u8,
+    environ: []const []const u8,
+    stdout: []u8,
+    stderr: []u8,
+    exit_code: ?u32,
+    prng_s: [4]u64,
+
+    pub fn deinit(self: *EngineSnapshot) void {
+        for (self.loaded.items) |*l| {
+            l.instance.deinit(self.alloc);
+            l.arena.deinit();
+        }
+        self.loaded.deinit(self.alloc);
+        self.store.deinit();
+        self.resume_arena.deinit();
+        self.alloc.free(self.stdout);
+        self.alloc.free(self.stderr);
+    }
+};
+
+/// Engine 全体の状態（Store + loaded 列 + WasiCtx）を snapshot バイト列へ
+/// 直列化する。返り値は呼び出し側が解放する。
+pub fn serializeEngine(
+    alloc: std.mem.Allocator,
+    s: *const Store,
+    loaded: []const Loaded,
+    ctx: *const wasi.WasiCtx,
+) std.mem.Allocator.Error![]u8 {
+    const header = try buildHeader(alloc);
+    defer alloc.free(header);
+
+    var payload = std.ArrayList(u8).empty;
+    defer payload.deinit(alloc);
+    var pw = Writer{ .alloc = alloc, .list = &payload };
+
+    // Store（長さ付き）。
+    var store_body = std.ArrayList(u8).empty;
+    defer store_body.deinit(alloc);
+    var sw = Writer{ .alloc = alloc, .list = &store_body };
+    try writeStoreBody(&sw, s);
+    try pw.int(u64, @intCast(store_body.items.len));
+    try pw.bytes(store_body.items);
+
+    // loaded（各モジュールは module + instance の長さ付き）。
+    try pw.int(u32, @intCast(loaded.len));
+    for (loaded) |l| {
+        var mb = std.ArrayList(u8).empty;
+        defer mb.deinit(alloc);
+        var mw = Writer{ .alloc = alloc, .list = &mb };
+        try writeModuleBody(&mw, &l.module);
+        try pw.int(u64, @intCast(mb.items.len));
+        try pw.bytes(mb.items);
+
+        var ib = std.ArrayList(u8).empty;
+        defer ib.deinit(alloc);
+        var iw = Writer{ .alloc = alloc, .list = &ib };
+        try writeInstanceBody(&iw, &l.instance);
+        try pw.int(u64, @intCast(ib.items.len));
+        try pw.bytes(ib.items);
+    }
+
+    // WasiCtx（長さ付き）。
+    var wb = std.ArrayList(u8).empty;
+    defer wb.deinit(alloc);
+    var ww = Writer{ .alloc = alloc, .list = &wb };
+    try writeWasiBody(&ww, ctx);
+    try pw.int(u64, @intCast(wb.items.len));
+    try pw.bytes(wb.items);
+
+    return assembleSnapshot(alloc, header, payload.items);
+}
+
+/// snapshot バイト列から Engine 全体の状態を復元する。
+/// 返り値は `EngineSnapshot.deinit`（または Engine へのムーブ）で解放する。
+pub fn deserializeEngine(alloc: std.mem.Allocator, bytes: []const u8) DeserializeError!EngineSnapshot {
+    const parsed = try parseSnapshot(bytes);
+    var r = Reader{ .bytes = parsed.payload };
+
+    // Store。
+    const store_len = try r.takeLen();
+    var sr = Reader{ .bytes = try r.take(store_len) };
+    var st = Store.init(alloc);
+    errdefer st.deinit();
+    try readStoreBody(alloc, &sr, &st);
+    if (sr.remaining() != 0) return error.TrailingData;
+
+    // loaded 列。
+    const loaded_count = try r.count();
+    var loaded = std.ArrayList(Loaded).empty;
+    errdefer {
+        for (loaded.items) |*l| {
+            l.instance.deinit(alloc);
+            l.arena.deinit();
+        }
+        loaded.deinit(alloc);
+    }
+    var i: usize = 0;
+    while (i < loaded_count) : (i += 1) {
+        try loaded.append(alloc, try readLoaded(alloc, &r));
+    }
+
+    // WasiCtx。
+    var resume_arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer resume_arena.deinit();
+    const wasi_len = try r.takeLen();
+    var wr = Reader{ .bytes = try r.take(wasi_len) };
+    const wd = try readWasiBody(alloc, &resume_arena, &wr);
+    errdefer alloc.free(wd.stdout);
+    errdefer alloc.free(wd.stderr);
+    if (wr.remaining() != 0) return error.TrailingData;
+
+    if (r.remaining() != 0) return error.TrailingData;
+
+    // 相互参照の整合（入力は信用できない）。
+    try validateEngine(&st, loaded.items);
+
+    return .{
+        .alloc = alloc,
+        .store = st,
+        .loaded = loaded,
+        .resume_arena = resume_arena,
+        .args = wd.args,
+        .environ = wd.environ,
+        .stdout = wd.stdout,
+        .stderr = wd.stderr,
+        .exit_code = wd.exit_code,
+        .prng_s = wd.prng_s,
+    };
+}
+
+/// 復元後の相互参照を検証する（違反は error、panic しない）。
+fn validateEngine(s: *const Store, loaded: []const Loaded) DeserializeError!void {
+    for (loaded) |*l| {
+        const m = &l.module;
+        const inst = &l.instance;
+
+        // bodies と funcs は同数。
+        if (m.bodies.len != m.funcs.len) return error.InvalidBodiesCount;
+
+        // 各定義関数の型インデックスが types の範囲内。
+        for (m.funcs) |ti| {
+            if (ti >= m.types.len) return error.InvalidTypeIndex;
+        }
+
+        // マッピング配列長は「インポート数 + 定義数」と一致する。
+        var imported_funcs: usize = 0;
+        var imported_mems: usize = 0;
+        var imported_globals: usize = 0;
+        var imported_tables: usize = 0;
+        for (m.imports) |imp| {
+            switch (imp.desc) {
+                .func => imported_funcs += 1,
+                .mem => imported_mems += 1,
+                .global => imported_globals += 1,
+                .table => imported_tables += 1,
+            }
+        }
+        if (inst.funcs.len != imported_funcs + m.funcs.len) return error.InvalidMappingLength;
+        if (inst.mems.len != imported_mems + m.mems.len) return error.InvalidMappingLength;
+        if (inst.globals.len != imported_globals + m.globals.len) return error.InvalidMappingLength;
+        if (inst.tables.len != imported_tables + m.tables.len) return error.InvalidMappingLength;
+
+        // マッピング配列の各値（Store アドレス）が範囲内。
+        for (inst.funcs) |a| if (a >= s.funcs.items.len) return error.InvalidAddress;
+        for (inst.mems) |a| if (a >= s.mems.items.len) return error.InvalidAddress;
+        for (inst.globals) |a| if (a >= s.globals.items.len) return error.InvalidAddress;
+        for (inst.tables) |a| if (a >= s.tables.items.len) return error.InvalidAddress;
+
+        // エクスポート値が指す Store アドレスが範囲内。
+        for (inst.exports) |e| try validateExtern(s, e.value);
+
+        // start が指す関数アドレスが範囲内。
+        if (inst.start) |addr| {
+            if (addr >= s.funcs.items.len) return error.InvalidAddress;
+        }
+    }
+
+    // 各関数のコード参照（wasm: module/func、host: レジストリ添字）。
+    for (s.funcs.items) |f| {
+        switch (f.code) {
+            .wasm => |c| {
+                if (c.module >= loaded.len) return error.InvalidModuleIndex;
+                if (c.func >= loaded[c.module].module.funcs.len) return error.InvalidFunctionIndex;
+            },
+            .host => |h| {
+                if (h >= std.meta.fields(wasi.Fn).len) return error.InvalidHostIndex;
+            },
+        }
+    }
+
+    // テーブル要素の関数アドレスが範囲内。
+    for (s.tables.items) |t| {
+        for (t.elements) |maybe_addr| {
+            if (maybe_addr) |a| if (a >= s.funcs.items.len) return error.InvalidAddress;
+        }
+    }
+
+    // メモリの不変条件（data.len はページ境界、min <= pages <= max）。
+    for (s.mems.items) |m| {
+        const bytes: u64 = @intCast(m.data.len);
+        if (bytes % store.PAGE_SIZE != 0) return error.InvalidAddress;
+        const pages = bytes / store.PAGE_SIZE;
+        if (pages < m.type.limits.min) return error.InvalidAddress;
+        if (m.type.limits.max) |max| {
+            if (m.type.limits.min > max) return error.InvalidAddress;
+            if (pages > max) return error.InvalidAddress;
+        }
+    }
+}
+
+fn validateExtern(s: *const Store, e: instance.Extern) DeserializeError!void {
+    switch (e) {
+        .func => |a| if (a >= s.funcs.items.len) return error.InvalidAddress,
+        .mem => |a| if (a >= s.mems.items.len) return error.InvalidAddress,
+        .global => |a| if (a >= s.globals.items.len) return error.InvalidAddress,
+        .table => |a| if (a >= s.tables.items.len) return error.InvalidAddress,
+    }
 }
 
 // ---- テスト ---------------------------------------------------------------
@@ -574,6 +1292,312 @@ test "readFunc rejects invalid code tag" {
     // 空の func type（params_len=0, results_len=0）+ 不正な code タグ。
     var r = Reader{ .bytes = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 2 } };
     try testing.expectError(error.InvalidCodeTag, readFunc(&r));
+}
+
+/// テスト用に「func×2（wasm 1 + host 1）・mem・global・table」を持つ Store と、
+/// それらを参照する Module + Instance を組み立てる。
+/// Module のスライスはアリーナ、Instance の配列は `alloc` が所有する。
+fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded: Loaded } {
+    var s = Store.init(alloc);
+    errdefer s.deinit();
+
+    _ = try s.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{.i32} }, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+    _ = try s.allocateFunc(.{ .type = .{ .params = &.{}, .results = &.{} }, .code = .{ .host = 0 } });
+    _ = try s.allocateMem(.{ .limits = .{ .min = 1, .max = null } });
+    _ = try s.allocateGlobal(.{ .value = .{ .i32 = 42 }, .mutable = true });
+    _ = try s.allocateTable(.{ .limits = .{ .min = 1, .max = null } });
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const types = try a.alloc(module.FuncType, 1);
+    types[0] = .{ .params = &.{}, .results = &.{.i32} };
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = 0;
+    const tables = try a.alloc(module.TableType, 1);
+    tables[0] = .{ .limits = .{ .min = 1, .max = null } };
+    const mems = try a.alloc(module.MemType, 1);
+    mems[0] = .{ .limits = .{ .min = 1, .max = null } };
+    const globals = try a.alloc(module.Global, 1);
+    globals[0] = .{ .type = .{ .val_type = .i32, .mutable = true }, .init = &.{} };
+    const exports = try a.alloc(module.Export, 4);
+    exports[0] = .{ .name = "f", .desc = .{ .func = 0 } };
+    exports[1] = .{ .name = "t", .desc = .{ .table = 0 } };
+    exports[2] = .{ .name = "m", .desc = .{ .mem = 0 } };
+    exports[3] = .{ .name = "g", .desc = .{ .global = 0 } };
+    const bodies = try a.alloc(module.FunctionBody, 1);
+    bodies[0] = .{ .locals = &.{}, .code = &.{0x0B} };
+
+    const m = Module{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = tables,
+        .mems = mems,
+        .globals = globals,
+        .exports = exports,
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+    };
+
+    const ifuncs = try alloc.alloc(u32, 1);
+    ifuncs[0] = 0;
+    const imems = try alloc.alloc(u32, 1);
+    imems[0] = 0;
+    const iglobals = try alloc.alloc(u32, 1);
+    iglobals[0] = 0;
+    const itables = try alloc.alloc(u32, 1);
+    itables[0] = 0;
+    const iexports = try alloc.alloc(instance.ExportInst, 4);
+    iexports[0] = .{ .name = "f", .value = .{ .func = 0 } };
+    iexports[1] = .{ .name = "t", .value = .{ .table = 0 } };
+    iexports[2] = .{ .name = "m", .value = .{ .mem = 0 } };
+    iexports[3] = .{ .name = "g", .value = .{ .global = 0 } };
+
+    const inst = Instance{
+        .funcs = ifuncs,
+        .mems = imems,
+        .globals = iglobals,
+        .tables = itables,
+        .exports = iexports,
+        .start = null,
+    };
+
+    return .{ .store = s, .loaded = .{ .arena = arena, .module = m, .instance = inst } };
+}
+
+test "roundtrip engine snapshot" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var wctx = wasi.WasiCtx.init(alloc, &.{ "prog", "arg1" }, &.{"KEY=VAL"});
+    defer wctx.deinit();
+    try wctx.stdout.appendSlice(alloc, "out\n");
+    try wctx.stderr.appendSlice(alloc, "err\n");
+    wctx.exit_code = 7;
+    wctx.prng.s = .{ 1, 2, 3, 4 };
+
+    const loaded = [_]Loaded{sample.loaded};
+    const bytes = try serializeEngine(alloc, &sample.store, &loaded, &wctx);
+    defer alloc.free(bytes);
+
+    var d = try deserializeEngine(alloc, bytes);
+    defer d.deinit();
+
+    // Store。
+    try testing.expectEqual(@as(usize, 2), d.store.funcs.items.len);
+    try testing.expectEqual(sample.store.funcs.items[0].code, d.store.funcs.items[0].code);
+    try testing.expectEqual(sample.store.funcs.items[1].code, d.store.funcs.items[1].code);
+    try testing.expect(sample.store.funcs.items[0].type.eql(d.store.funcs.items[0].type));
+    try testing.expectEqual(@as(usize, 1), d.store.mems.items.len);
+    try testing.expectEqualSlices(u8, sample.store.mems.items[0].data, d.store.mems.items[0].data);
+    try testing.expectEqual(@as(usize, 1), d.store.globals.items.len);
+    try testing.expect(sample.store.globals.items[0].value.eql(d.store.globals.items[0].value));
+    try testing.expectEqual(@as(usize, 1), d.store.tables.items.len);
+
+    // loaded。
+    try testing.expectEqual(@as(usize, 1), d.loaded.items.len);
+    const m = &d.loaded.items[0].module;
+    const inst = &d.loaded.items[0].instance;
+    try testing.expectEqual(@as(usize, 1), m.types.len);
+    try testing.expect(sample.loaded.module.types[0].eql(m.types[0]));
+    try testing.expectEqualSlices(u32, sample.loaded.module.funcs, m.funcs);
+    try testing.expectEqual(@as(usize, 1), m.tables.len);
+    try testing.expectEqual(@as(usize, 1), m.mems.len);
+    try testing.expectEqual(@as(usize, 1), m.globals.len);
+    try testing.expectEqual(@as(usize, 4), m.exports.len);
+    try testing.expectEqualStrings("f", m.exports[0].name);
+    try testing.expectEqual(@as(usize, 1), m.bodies.len);
+    try testing.expectEqual(@as(usize, 1), inst.funcs.len);
+    try testing.expectEqual(@as(u32, 0), inst.funcs[0]);
+    try testing.expectEqual(@as(usize, 1), inst.mems.len);
+    try testing.expectEqual(@as(usize, 1), inst.globals.len);
+    try testing.expectEqual(@as(usize, 1), inst.tables.len);
+    try testing.expectEqual(@as(usize, 4), inst.exports.len);
+    try testing.expectEqualStrings("g", inst.exports[3].name);
+    try testing.expectEqual(@as(?u32, null), inst.start);
+
+    // WasiCtx。
+    try testing.expectEqual(@as(usize, 2), d.args.len);
+    try testing.expectEqualStrings("prog", d.args[0]);
+    try testing.expectEqualStrings("arg1", d.args[1]);
+    try testing.expectEqualStrings("KEY=VAL", d.environ[0]);
+    try testing.expectEqualStrings("out\n", d.stdout);
+    try testing.expectEqualStrings("err\n", d.stderr);
+    try testing.expectEqual(@as(?u32, 7), d.exit_code);
+    try testing.expectEqual(@as([4]u64, .{ 1, 2, 3, 4 }), d.prng_s);
+}
+
+test "validateEngine rejects out-of-range code references" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    const loaded = [_]Loaded{sample.loaded};
+    try validateEngine(&sample.store, &loaded);
+
+    sample.store.funcs.items[0].code = .{ .wasm = .{ .module = 1, .func = 0 } };
+    try testing.expectError(error.InvalidModuleIndex, validateEngine(&sample.store, &loaded));
+
+    sample.store.funcs.items[0].code = .{ .wasm = .{ .module = 0, .func = 1 } };
+    try testing.expectError(error.InvalidFunctionIndex, validateEngine(&sample.store, &loaded));
+    sample.store.funcs.items[0].code = .{ .wasm = .{ .module = 0, .func = 0 } };
+
+    sample.store.funcs.items[1].code = .{ .host = std.math.maxInt(u32) };
+    try testing.expectError(error.InvalidHostIndex, validateEngine(&sample.store, &loaded));
+}
+
+test "validateEngine rejects invalid addresses and counts" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var loaded = [_]Loaded{sample.loaded};
+
+    // start のアドレスが範囲外。
+    loaded[0].instance.start = std.math.maxInt(u32);
+    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    loaded[0].instance.start = null;
+
+    // マッピング配列長の不一致（funcs を空に）。
+    const orig_funcs = loaded[0].instance.funcs;
+    loaded[0].instance.funcs = &.{};
+    try testing.expectError(error.InvalidMappingLength, validateEngine(&sample.store, &loaded));
+    loaded[0].instance.funcs = orig_funcs;
+
+    // 定義関数の型インデックスが範囲外。
+    loaded[0].module.funcs = &[_]u32{1};
+    try testing.expectError(error.InvalidTypeIndex, validateEngine(&sample.store, &loaded));
+    loaded[0].module.funcs = &[_]u32{0};
+
+    // bodies と funcs の個数不一致。
+    loaded[0].module.bodies = &.{};
+    try testing.expectError(error.InvalidBodiesCount, validateEngine(&sample.store, &loaded));
+}
+
+test "validateEngine rejects out-of-range mapping values, table elements, and memory invariants" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var loaded = [_]Loaded{sample.loaded};
+
+    // マッピング配列の値（Store アドレス）が範囲外。
+    loaded[0].instance.funcs = &[_]u32{std.math.maxInt(u32)};
+    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    loaded[0].instance.funcs = &[_]u32{0};
+
+    loaded[0].instance.mems = &[_]u32{std.math.maxInt(u32)};
+    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    loaded[0].instance.mems = &[_]u32{0};
+
+    loaded[0].instance.globals = &[_]u32{std.math.maxInt(u32)};
+    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    loaded[0].instance.globals = &[_]u32{0};
+
+    loaded[0].instance.tables = &[_]u32{std.math.maxInt(u32)};
+    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    loaded[0].instance.tables = &[_]u32{0};
+
+    // テーブル要素の関数アドレスが範囲外。
+    sample.store.tables.items[0].elements[0] = std.math.maxInt(u32);
+    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    sample.store.tables.items[0].elements[0] = null;
+
+    // メモリ不変条件の破れ（min と data.len の不一致）。
+    sample.store.mems.items[0].type.limits.min = 2;
+    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+    sample.store.mems.items[0].type.limits.min = 1;
+
+    // メモリ不変条件の破れ（min > max）。
+    sample.store.mems.items[0].type.limits.max = 0;
+    try testing.expectError(error.InvalidAddress, validateEngine(&sample.store, &loaded));
+}
+
+test "validateEngine accepts a grown memory" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    const loaded = [_]Loaded{sample.loaded};
+    // memory.grow 後は data.len > min * PAGE_SIZE となる。これは合法。
+    _ = try sample.store.growMem(0, 1);
+    try validateEngine(&sample.store, &loaded);
+}
+
+test "validateExtern rejects out-of-range addresses" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    try testing.expectError(error.InvalidAddress, validateExtern(&sample.store, .{ .func = std.math.maxInt(u32) }));
+    try testing.expectError(error.InvalidAddress, validateExtern(&sample.store, .{ .mem = std.math.maxInt(u32) }));
+    try testing.expectError(error.InvalidAddress, validateExtern(&sample.store, .{ .global = std.math.maxInt(u32) }));
+    try testing.expectError(error.InvalidAddress, validateExtern(&sample.store, .{ .table = std.math.maxInt(u32) }));
+
+    // 正常系。
+    try validateExtern(&sample.store, .{ .func = 0 });
+    try validateExtern(&sample.store, .{ .mem = 0 });
+    try validateExtern(&sample.store, .{ .global = 0 });
+    try validateExtern(&sample.store, .{ .table = 0 });
+}
+
+test "deserializeEngine rejects truncation" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var wctx = wasi.WasiCtx.init(alloc, &.{}, &.{});
+    defer wctx.deinit();
+
+    const loaded = [_]Loaded{sample.loaded};
+    const bytes = try serializeEngine(alloc, &sample.store, &loaded, &wctx);
+    defer alloc.free(bytes);
+
+    // マジックのみ。
+    try testing.expectError(error.Truncated, deserializeEngine(alloc, bytes[0..magic.len]));
+    // payload 全長に満たない。
+    try testing.expectError(error.Truncated, deserializeEngine(alloc, bytes[0 .. bytes.len - 1]));
+}
+
+test "deserializeEngine rejects trailing data" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    var wctx = wasi.WasiCtx.init(alloc, &.{}, &.{});
+    defer wctx.deinit();
+
+    const loaded = [_]Loaded{sample.loaded};
+    const bytes = try serializeEngine(alloc, &sample.store, &loaded, &wctx);
+    defer alloc.free(bytes);
+
+    var extra = std.ArrayList(u8).empty;
+    defer extra.deinit(alloc);
+    try extra.appendSlice(alloc, bytes);
+    try extra.append(alloc, 0);
+
+    try testing.expectError(error.TrailingData, deserializeEngine(alloc, extra.items));
 }
 
 fn emptySnapshot() ![]u8 {

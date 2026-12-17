@@ -17,6 +17,7 @@ const instance = @import("instance.zig");
 const interp = @import("interp.zig");
 const wasi = @import("wasi.zig");
 const value = @import("value.zig");
+const snap = @import("snapshot.zig");
 
 const Store = store.Store;
 const Module = module.Module;
@@ -44,12 +45,7 @@ pub const Error = error{
 } || interp.Error || instance.Error || decoder.Error;
 
 /// 読み込み済みのモジュール 1 つ分。
-const Loaded = struct {
-    /// デコード結果（Module の各スライス）を所有するアリーナ。
-    arena: std.heap.ArenaAllocator,
-    module: Module,
-    instance: Instance,
-};
+const Loaded = snap.Loaded;
 
 pub const Engine = struct {
     alloc: std.mem.Allocator,
@@ -59,6 +55,9 @@ pub const Engine = struct {
     wasi_ctx: *wasi.WasiCtx,
     host_funcs: [std.meta.fields(wasi.Fn).len]interp.HostFunc,
     loaded: std.ArrayList(Loaded),
+    /// `resumeFrom` で復元した args/environ を所有するアリーナ。
+    /// `init` 経由の場合は空（args/environ は借用のまま）。
+    resume_arena: std.heap.ArenaAllocator,
 
     pub fn init(alloc: std.mem.Allocator, args: []const []const u8, environ: []const []const u8) std.mem.Allocator.Error!Engine {
         const ctx = try alloc.create(wasi.WasiCtx);
@@ -70,6 +69,7 @@ pub const Engine = struct {
             .wasi_ctx = ctx,
             .host_funcs = wasi.hostFuncs(ctx),
             .loaded = .empty,
+            .resume_arena = std.heap.ArenaAllocator.init(alloc),
         };
     }
 
@@ -82,6 +82,42 @@ pub const Engine = struct {
         self.store.deinit();
         self.wasi_ctx.deinit();
         self.alloc.destroy(self.wasi_ctx);
+        self.resume_arena.deinit();
+    }
+
+    /// 現在の実行時状態（Store + loaded + WasiCtx）を snapshot バイト列へ
+    /// 直列化する。返り値は呼び出し側が `alloc.free` で解放する。
+    pub fn snapshot(self: *const Engine, alloc: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        return snap.serializeEngine(alloc, &self.store, self.loaded.items, self.wasi_ctx);
+    }
+
+    /// snapshot バイト列から新しい Engine を復元する。`run` / `invoke` を
+    /// そのまま続行できる（グローバル・メモリ・stdout/stderr・exit_code・
+    /// args/environ が保存される）。
+    pub fn resumeFrom(alloc: std.mem.Allocator, bytes: []const u8) snap.DeserializeError!Engine {
+        var data = try snap.deserializeEngine(alloc, bytes);
+        errdefer data.deinit();
+
+        const ctx = try alloc.create(wasi.WasiCtx);
+        errdefer alloc.destroy(ctx);
+        ctx.* = .{
+            .alloc = alloc,
+            .args = data.args,
+            .environ = data.environ,
+            .stdout = .{ .items = data.stdout, .capacity = data.stdout.len },
+            .stderr = .{ .items = data.stderr, .capacity = data.stderr.len },
+            .exit_code = data.exit_code,
+            .prng = .{ .s = data.prng_s },
+        };
+
+        return .{
+            .alloc = alloc,
+            .store = data.store,
+            .wasi_ctx = ctx,
+            .host_funcs = wasi.hostFuncs(ctx),
+            .loaded = data.loaded,
+            .resume_arena = data.resume_arena,
+        };
     }
 
     /// モジュールをデコードし、WASI インポートを解決してインスタンス化する。
