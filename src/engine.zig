@@ -145,22 +145,24 @@ pub const Engine = struct {
         const pre_elems = self.store.elems.items.len;
         const pre_structs = self.store.structs.items.len;
         const pre_arrays = self.store.arrays.items.len;
+        const pre_tags = self.store.tags.items.len;
+        const pre_exns = self.store.exns.items.len;
         const pre_extern_boxes = self.store.extern_boxes.items.len;
 
         const imports = self.resolveImports(&m) catch |err| {
-            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_extern_boxes);
+            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_tags, pre_exns, pre_extern_boxes);
             return err;
         };
         defer self.alloc.free(imports);
 
         const inst = instance.instantiate(self.alloc, &self.store, module_idx, &m, imports) catch |err| {
-            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_extern_boxes);
+            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_tags, pre_exns, pre_extern_boxes);
             return err;
         };
         var inst_mut = inst;
         errdefer {
             inst_mut.deinit(self.alloc);
-            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_extern_boxes);
+            self.store.rollbackTo(pre_funcs, pre_mems, pre_globals, pre_tables, pre_datas, pre_elems, pre_structs, pre_arrays, pre_tags, pre_exns, pre_extern_boxes);
         }
 
         try self.loaded.append(self.alloc, .{ .arena = arena, .module = m, .instance = inst });

@@ -61,6 +61,24 @@ pub const If = struct {
     end: u32,
 };
 
+/// try_table の catch 節の種類。
+pub const CatchKind = enum { catch_, catch_ref, catch_all, catch_all_ref };
+
+/// try_table の catch 節。`tag` はタグインデックス（catch_all 系では未使用）。
+/// `label` は try_table の外側のラベルを指す depth。
+pub const Catch = struct {
+    kind: CatchKind,
+    tag: u32 = 0,
+    label: u32,
+};
+
+/// try_table 命令。`end` は対応する end 命令のリスト上のインデックス。
+pub const TryTable = struct {
+    block_type: BlockType,
+    catches: []const Catch,
+    end: u32,
+};
+
 pub const CallIndirect = struct {
     type_idx: u32,
     table_idx: u32,
@@ -567,6 +585,14 @@ pub const Instruction = union(enum) {
     /// return_call_ref（0x15）: call_ref の末尾呼び出し版。
     return_call_ref: u32,
 
+    // exception handling
+    /// throw（0x08）: タグインデックス。
+    throw: u32,
+    /// throw_ref（0x0A）: スタック上の exnref を投げる。
+    throw_ref,
+    /// try_table（0x1F）。
+    try_table: TryTable,
+
     // parametric
     drop,
     select,
@@ -834,7 +860,7 @@ pub fn decode(alloc: std.mem.Allocator, code: []const u8) Error![]Instruction {
     var r = Reader.init(code);
     var list = std.ArrayList(Instruction).empty;
 
-    const Kind = enum { func, block, loop, if_ };
+    const Kind = enum { func, block, loop, if_, try_table };
     const Open = struct { idx: u32, kind: Kind };
     var blocks = std.ArrayList(Open).empty;
     defer blocks.deinit(alloc);
@@ -858,8 +884,29 @@ pub fn decode(alloc: std.mem.Allocator, code: []const u8) Error![]Instruction {
                     .block => try list.append(alloc, .{ .block = .{ .block_type = bt, .end = 0 } }),
                     .loop => try list.append(alloc, .{ .loop = .{ .block_type = bt, .end = 0 } }),
                     .if_ => try list.append(alloc, .{ .if_ = .{ .block_type = bt, .else_ = null, .end = 0 } }),
-                    .func => unreachable,
+                    .func, .try_table => unreachable,
                 }
+            },
+            0x1F => { // try_table
+                const bt = try readBlockType(&r);
+                const catch_count = try r.readUleb32();
+                var catches = std.ArrayList(Catch).empty;
+                defer catches.deinit(alloc);
+                var ci: u32 = 0;
+                while (ci < catch_count) : (ci += 1) {
+                    const ckind = try r.readByte();
+                    switch (ckind) {
+                        0x00 => try catches.append(alloc, .{ .kind = .catch_, .tag = try r.readUleb32(), .label = try r.readUleb32() }),
+                        0x01 => try catches.append(alloc, .{ .kind = .catch_ref, .tag = try r.readUleb32(), .label = try r.readUleb32() }),
+                        0x02 => try catches.append(alloc, .{ .kind = .catch_all, .label = try r.readUleb32() }),
+                        0x03 => try catches.append(alloc, .{ .kind = .catch_all_ref, .label = try r.readUleb32() }),
+                        else => return error.UnsupportedOpcode,
+                    }
+                }
+                const catches_slice = try catches.toOwnedSlice(alloc);
+                const idx: u32 = @intCast(list.items.len);
+                try blocks.append(alloc, .{ .idx = idx, .kind = .try_table });
+                try list.append(alloc, .{ .try_table = .{ .block_type = bt, .catches = catches_slice, .end = 0 } });
             },
             0x05 => { // else: 直近の if を閉じる
                 if (blocks.items.len == 0) return error.UnexpectedElse;
@@ -877,6 +924,7 @@ pub fn decode(alloc: std.mem.Allocator, code: []const u8) Error![]Instruction {
                     .block => list.items[ob.idx].block.end = end_idx,
                     .loop => list.items[ob.idx].loop.end = end_idx,
                     .if_ => list.items[ob.idx].if_.end = end_idx,
+                    .try_table => list.items[ob.idx].try_table.end = end_idx,
                 }
                 try list.append(alloc, .end);
             },
@@ -933,6 +981,8 @@ fn decodeSimple(alloc: std.mem.Allocator, op: u8, r: *Reader) Error!Instruction 
         // control (制御構造は decode() 側で処理)
         0x00 => .unreachable_,
         0x01 => .nop,
+        0x08 => .{ .throw = try r.readUleb32() },
+        0x0A => .throw_ref,
         0x0C => .{ .br = try r.readUleb32() },
         0x0D => .{ .br_if = try r.readUleb32() },
         0x0E => br_table: {

@@ -29,6 +29,15 @@ pub const FuncType = struct {
     }
 };
 
+/// タグ型（throw のペイロード型）。params のみで results は常に空。
+pub const TagType = struct {
+    params: []const ValType,
+
+    pub fn eql(self: TagType, other: TagType) bool {
+        return valTypeSliceEql(self.params, other.params);
+    }
+};
+
 fn valTypeSliceEql(a: []const ValType, b: []const ValType) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
@@ -146,6 +155,7 @@ pub const ImportDesc = union(enum) {
     table: TableType,
     mem: MemType,
     global: GlobalType,
+    tag: u32, // 型インデックス（tag 型）
 };
 
 pub const Import = struct {
@@ -160,6 +170,7 @@ pub const ExportDesc = union(enum) {
     table: u32,
     mem: u32,
     global: u32,
+    tag: u32,
 };
 
 pub const Export = struct {
@@ -230,7 +241,6 @@ pub const Data = struct {
 /// デコード済みモジュールの静的表現。
 ///
 /// 各スライスはデコーダに渡したアロケータが所有する。
-/// data count / tag セクションは後で追加する。
 pub const Module = struct {
     /// 型セクションの型定義（インデックス空間はこの列の添字）。
     types: []const SubType,
@@ -252,6 +262,8 @@ pub const Module = struct {
     data: []const Data,
     /// data count セクションの値（セクション無しは null）。
     data_count: ?u32,
+    /// tag セクションのタグ型（インデックス空間はこの列の添字）。
+    tags: []const TagType = &.{},
 
     /// 型インデックスから関数型を引く。範囲外・関数型以外は null。
     pub fn funcType(self: Module, idx: u32) ?FuncType {

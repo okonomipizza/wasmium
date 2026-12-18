@@ -15,6 +15,7 @@ const AddrType = module.AddrType;
 const TableType = module.TableType;
 const MemType = module.MemType;
 const GlobalType = module.GlobalType;
+const TagType = module.TagType;
 const ImportDesc = module.ImportDesc;
 const Import = module.Import;
 const ExportDesc = module.ExportDesc;
@@ -41,6 +42,9 @@ pub const Error = error{
     DataCountMismatch,
     NameNotUtf8,
     InvalidValueType,
+    InvalidTagAttr,
+    /// tag セクションの型インデックスが範囲外、または関数型以外を指す。
+    InvalidTypeIndex,
 } || reader.Error || std.mem.Allocator.Error;
 
 const MAGIC = "\x00asm";
@@ -67,6 +71,7 @@ pub const Decoder = struct {
     elems: std.ArrayList(Elem),
     data: std.ArrayList(Data),
     data_count: ?u32 = null,
+    tags: std.ArrayList(TagType),
 
     pub fn init(alloc: std.mem.Allocator, bytes: []const u8) Decoder {
         return .{
@@ -85,6 +90,7 @@ pub const Decoder = struct {
             .elems = .empty,
             .data = .empty,
             .data_count = null,
+            .tags = .empty,
         };
     }
 
@@ -116,6 +122,7 @@ pub const Decoder = struct {
                 10 => try self.readCodeSection(&sr),
                 11 => try self.readDataSection(&sr),
                 12 => try self.readDataCountSection(&sr),
+                13 => try self.readTagSection(&sr),
                 else => {},
             }
         }
@@ -138,6 +145,7 @@ pub const Decoder = struct {
             .elems = try self.elems.toOwnedSlice(self.alloc),
             .data = try self.data.toOwnedSlice(self.alloc),
             .data_count = self.data_count,
+            .tags = try self.tags.toOwnedSlice(self.alloc),
         };
     }
 
@@ -215,6 +223,7 @@ pub const Decoder = struct {
                 0x01 => .{ .table = try readTableType(sr) },
                 0x02 => .{ .mem = try readMemType(sr) },
                 0x03 => .{ .global = try readGlobalType(sr) },
+                0x04 => .{ .tag = try sr.readUleb32() },
                 else => return error.InvalidImportKind,
             };
             try self.imports.append(self.alloc, .{ .module = mod_name, .name = field_name, .desc = desc });
@@ -266,6 +275,7 @@ pub const Decoder = struct {
                 0x01 => .{ .table = try sr.readUleb32() },
                 0x02 => .{ .mem = try sr.readUleb32() },
                 0x03 => .{ .global = try sr.readUleb32() },
+                0x04 => .{ .tag = try sr.readUleb32() },
                 else => return error.InvalidExportKind,
             };
             try self.exports.append(self.alloc, .{ .name = name, .desc = desc });
@@ -419,6 +429,24 @@ pub const Decoder = struct {
     /// data count セクション（id 12）。data セグメント総数を保持する。
     fn readDataCountSection(self: *Decoder, sr: *Reader) Error!void {
         self.data_count = try sr.readUleb32();
+        if (!sr.eof()) return error.SectionSizeMismatch;
+    }
+
+    /// tag セクション（id 13）。各 tag は「属性 0x00 + 型インデックス」で、
+    /// 参照先の関数型の params を専用 TagType として保持する（results は空）。
+    fn readTagSection(self: *Decoder, sr: *Reader) Error!void {
+        const count = try sr.readUleb32();
+        for (0..count) |_| {
+            const attr = try sr.readByte();
+            if (attr != 0x00) return error.InvalidTagAttr;
+            const type_idx = try sr.readUleb32();
+            if (type_idx >= self.types.items.len) return error.InvalidTypeIndex;
+            const params: []const ValType = switch (self.types.items[type_idx].composite) {
+                .func => |ft| ft.params,
+                else => return error.InvalidTypeIndex,
+            };
+            try self.tags.append(self.alloc, .{ .params = params });
+        }
         if (!sr.eof()) return error.SectionSizeMismatch;
     }
 
@@ -1036,4 +1064,53 @@ test "decode data count mismatch" {
         0x0C, 0x01, 0x02, // data count: 2（data セグメントは 0）
     };
     try testing.expectError(error.DataCountMismatch, decodeWith(&bytes));
+}
+
+test "decode tag section (id 13)" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x01, 0x7F, 0x00, // type: 1 func (i32) -> ()
+        0x0D, 0x03, 0x01, 0x00, 0x00, // tag: 1 tag (attr 0, type 0)
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.tags.len);
+    try testing.expectEqual(@as(usize, 1), m.tags[0].params.len);
+    try testing.expectEqual(ValType.i32, m.tags[0].params[0]);
+}
+
+test "decode tag import and export (kind 0x04)" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x01, 0x7F, 0x00, // type: 1 func (i32) -> ()
+        0x02, 0x07, 0x01, 0x01, 0x6D, 0x01, 0x74, 0x04, 0x00, // import "m"."t" tag type 0
+        0x07, 0x05, 0x01, 0x01, 0x74, 0x04, 0x00, // export "t" tag 0
+    };
+    var d = try decodeWith(&bytes);
+    defer d.deinit();
+    const m = d.module;
+    try testing.expectEqual(@as(usize, 1), m.imports.len);
+    try testing.expectEqualStrings("m", m.imports[0].module);
+    try testing.expectEqualStrings("t", m.imports[0].name);
+    try testing.expectEqual(ImportDesc{ .tag = 0 }, m.imports[0].desc);
+    try testing.expectEqual(@as(usize, 1), m.exports.len);
+    try testing.expectEqualStrings("t", m.exports[0].name);
+    try testing.expectEqual(ExportDesc{ .tag = 0 }, m.exports[0].desc);
+}
+
+test "decode rejects invalid tag attribute" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x0D, 0x03, 0x01, 0x01, 0x00, // tag: 1 tag, attr 0x01（不正）, type 0
+    };
+    try testing.expectError(error.InvalidTagAttr, decodeWith(&bytes));
+}
+
+test "decode rejects tag type index out of range" {
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x0D, 0x03, 0x01, 0x00, 0x00, // tag: 1 tag (attr 0, type 0)だが型セクションなし
+    };
+    try testing.expectError(error.InvalidTypeIndex, decodeWith(&bytes));
 }

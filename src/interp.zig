@@ -20,6 +20,16 @@ const HeapType = value.HeapType;
 
 const UnpackMode = enum { none, signed, unsigned };
 
+/// raise（例外投入）の結果。
+const UnwindResult = enum {
+    /// 捕捉され、ハンドラへ分岐して実行継続。
+    caught,
+    /// 捕捉されずルートまで伝播した（トラップ）。
+    uncaught,
+    /// 捕捉され、catch ラベルがルート関数の return に一致して呼び出し完了。
+    returned,
+};
+
 pub const Error = error{
     Unreachable,
     IntegerDivideByZero,
@@ -75,6 +85,12 @@ pub const Error = error{
     InvalidArrayReference,
     /// array の添字または範囲が境界外。
     OutOfBoundsArrayAccess,
+    /// タグインデックスがインスタンスの tag 空間を超えている。
+    InvalidTagIndex,
+    /// catch 節のラベルが利用可能なラベル空間を超えている。
+    InvalidLabel,
+    /// 例外がどの try_table にも捕捉されずルートまで伝播した（トラップ）。
+    UncaughtException,
 } || std.mem.Allocator.Error || instr.Error;
 
 /// ホスト関数に渡す呼び出しコンテキスト。
@@ -112,7 +128,7 @@ pub const HostFunc = struct {
 
 /// 制御スタックの 1 フレーム（block / loop / if / 関数本体）。
 const Control = struct {
-    kind: enum { func, block, loop, if_ },
+    kind: enum { func, block, loop, if_, try_table },
     /// エントリ時点の値スタック高さ（分岐時の巻き戻しに使う）。
     /// パラメータの下の高さを指す（パラメータはこの上に積まれる）。
     stack_base: usize,
@@ -124,6 +140,8 @@ const Control = struct {
     cont_pc: usize,
     /// if の end 命令の index（else_ 命令がここへ飛ぶ）。それ以外は未使用。
     end_pc: usize,
+    /// try_table の catch 節リスト（try_table 以外は空）。
+    catches: []const instr.Catch = &.{},
 };
 
 /// 関数呼び出しの 1 フレーム（1 関数活性 = 1 フレーム）。
@@ -223,11 +241,11 @@ pub const Interpreter = struct {
                 .nop => {},
 
                 // control
-                .block => |b| try self.pushControl(.block, b.block_type, b.end + 1, 0),
-                .loop => |l| try self.pushControl(.loop, l.block_type, self.pc, 0),
+                .block => |b| try self.pushControl(.block, b.block_type, b.end + 1, 0, &.{}),
+                .loop => |l| try self.pushControl(.loop, l.block_type, self.pc, 0, &.{}),
                 .if_ => |i| {
                     const cond = self.stack.pop().?.i32;
-                    try self.pushControl(.if_, i.block_type, i.end + 1, i.end);
+                    try self.pushControl(.if_, i.block_type, i.end + 1, i.end, &.{});
                     if (cond == 0) {
                         // else がある場合はその直後の命令へ、なければ end へ。
                         self.pc = if (i.else_) |e| e + 1 else i.end;
@@ -242,7 +260,7 @@ pub const Interpreter = struct {
                         },
                         // フォールスルー: パラメータを破棄し、結果のみ残す。
                         // loop はここで抜ける（br のみが cont_pc へ戻る）。
-                        .loop, .block, .if_ => {
+                        .loop, .block, .if_, .try_table => {
                             self.stack.items.len = c.stack_base + c.result_arity;
                         },
                     }
@@ -270,6 +288,33 @@ pub const Interpreter = struct {
                     const frame = &self.frames.items[self.frames.items.len - 1];
                     const depth = self.controls.items.len - 1 - frame.control_base;
                     if (try self.doBranch(@intCast(depth))) return;
+                },
+                .try_table => |tt| try self.pushControl(.try_table, tt.block_type, tt.end + 1, 0, tt.catches),
+                .throw => |tag_idx| {
+                    const frame = &self.frames.items[self.frames.items.len - 1];
+                    if (tag_idx >= frame.inst.tags.len) return error.InvalidTagIndex;
+                    const tag_addr = frame.inst.tags[tag_idx];
+                    const tag = self.store.tag(tag_addr);
+                    const payload = try self.popArgs(a, tag.type.params.len);
+                    const exn_addr = try self.store.allocateExn(tag_addr, payload);
+                    switch (try self.raise(exn_addr)) {
+                        .caught => {},
+                        .returned => return,
+                        .uncaught => return error.UncaughtException,
+                    }
+                },
+                .throw_ref => {
+                    const v = self.stack.pop().?;
+                    if (isNullRef(v)) return error.NullReference;
+                    const exn_addr = switch (v) {
+                        .exnref => |e| e orelse unreachable,
+                        else => return error.TypeMismatch,
+                    };
+                    switch (try self.raise(exn_addr)) {
+                        .caught => {},
+                        .returned => return,
+                        .uncaught => return error.UncaughtException,
+                    }
                 },
                 .call => |func_idx| {
                     const funcs = self.frames.items[self.frames.items.len - 1].inst.funcs;
@@ -989,7 +1034,7 @@ pub const Interpreter = struct {
 
     // ---- ヘルパー ----
 
-    fn pushControl(self: *Interpreter, kind: @FieldType(Control, "kind"), bt: BlockType, cont_pc: usize, end_pc: usize) Error!void {
+    fn pushControl(self: *Interpreter, kind: @FieldType(Control, "kind"), bt: BlockType, cont_pc: usize, end_pc: usize, catches: []const instr.Catch) Error!void {
         const sig = try self.blockSignature(bt);
         try self.controls.append(self.alloc, .{
             .kind = kind,
@@ -1000,6 +1045,7 @@ pub const Interpreter = struct {
             .result_arity = sig.results,
             .cont_pc = cont_pc,
             .end_pc = end_pc,
+            .catches = catches,
         });
     }
 
@@ -1136,6 +1182,7 @@ pub const Interpreter = struct {
             .externref => |p| p == null,
             .struct_ref => |a| a == null,
             .array_ref => |a| a == null,
+            .exnref => |e| e == null,
             else => false,
         };
     }
@@ -1148,6 +1195,7 @@ pub const Interpreter = struct {
             .externref => |pa| pa == b.externref,
             .struct_ref => |sa| sa == b.struct_ref,
             .array_ref => |aa| aa == b.array_ref,
+            .exnref => |e| e == b.exnref,
             .i31 => |x| x == b.i31,
             else => false,
         };
@@ -1367,6 +1415,11 @@ pub const Interpreter = struct {
                     .extern_, .any => true,
                     else => false,
                 };
+            },
+            .exnref => |maybe| {
+                if (maybe == null) return false;
+                // exn は any の部分型ではなく独立のトップ型（module.abstractSubtype 参照）。
+                return heap == .exn;
             },
             .i31 => return module.heapTypeSubtypeAcross(self.alloc, mod.types, .i31, mod.types, heap),
             .struct_ref => |maybe| {
@@ -1695,6 +1748,102 @@ pub const Interpreter = struct {
     fn doBranch(self: *Interpreter, depth: u32) Error!bool {
         if (try self.branch(depth)) return self.leaveFunction();
         return false;
+    }
+
+    /// 例外 exn_addr を投げ、最内のハンドラへ分岐する。
+    /// 捕捉できなければ関数フレームをまたいで遡上し、ルートまで到達したら uncaught。
+    fn raise(self: *Interpreter, exn_addr: store.ExnAddr) Error!UnwindResult {
+        const exn = self.store.exn(exn_addr);
+        while (true) {
+            const frame = self.frames.items[self.frames.items.len - 1];
+            const func_idx = frame.control_base;
+
+            // 現在の関数内で、最内の try_table を末尾から探す。
+            var tt_idx_opt: ?usize = null;
+            var i = self.controls.items.len;
+            while (i > func_idx + 1) {
+                i -= 1;
+                if (self.controls.items[i].kind == .try_table) {
+                    tt_idx_opt = i;
+                    break;
+                }
+            }
+
+            if (tt_idx_opt) |tt_idx| {
+                const tt = self.controls.items[tt_idx];
+
+                // catch 節を順に評価する。
+                var matched: ?instr.Catch = null;
+                for (tt.catches) |c| {
+                    switch (c.kind) {
+                        .catch_, .catch_ref => {
+                            if (c.tag < frame.inst.tags.len and exn.tag == frame.inst.tags[c.tag]) {
+                                matched = c;
+                                break;
+                            }
+                        },
+                        .catch_all, .catch_all_ref => {
+                            matched = c;
+                            break;
+                        },
+                    }
+                    if (matched != null) break;
+                }
+
+                if (matched) |c| {
+                    // スタックを try_table の stack_base まで巻き戻し、payload を push。
+                    self.stack.items.len = tt.stack_base;
+                    try self.stack.appendSlice(self.alloc, exn.payload);
+                    const is_ref = switch (c.kind) {
+                        .catch_ref, .catch_all_ref => true,
+                        else => false,
+                    };
+                    if (is_ref) try self.stack.append(self.alloc, .{ .exnref = exn_addr });
+                    // catch ラベルは try_table の外側（try_table 自身を含まない）の
+                    // ラベル空間で数えられる。controls には try_table が混在するため、
+                    // 分岐可能ラベル（block/loop/if_/func）だけを数えて対象を探す。
+                    // 対象の controls インデックスを求めた後、真のスタック先頭
+                    // （controls.items.len - 1）からの depth へ換算する。throw が
+                    // try_table 内のネストしたブロックから発せられた場合、tt_idx と
+                    // 先頭の間にある制御も depth に含める必要がある。
+                    var target_idx_opt: ?usize = null;
+                    var idx = tt_idx;
+                    var remaining = c.label;
+                    while (idx > 0) {
+                        idx -= 1;
+                        if (self.controls.items[idx].kind != .try_table) {
+                            if (remaining == 0) {
+                                target_idx_opt = idx;
+                                break;
+                            }
+                            remaining -= 1;
+                        }
+                    }
+                    const target_idx = target_idx_opt orelse return error.InvalidLabel;
+                    const depth: u32 = @intCast(self.controls.items.len - 1 - target_idx);
+                    if (try self.doBranch(depth)) {
+                        return .returned;
+                    } else {
+                        return .caught;
+                    }
+                } else {
+                    // 一致なし: try_table を破棄して外側へ伝播。
+                    self.stack.items.len = tt.stack_base;
+                    self.controls.items.len = tt_idx;
+                    continue;
+                }
+            } else {
+                // この関数に try_table が無い。関数を巻き戻す。
+                // 呼び出し先が積んだ値（ペイロードは既に exn に取り込まれている）を
+                // 捨て、呼び出し元のスタック高さまで巻き戻す。
+                self.stack.items.len = self.controls.items[func_idx].stack_base;
+                self.controls.items.len = func_idx;
+                if (self.leaveFunction()) {
+                    return .uncaught;
+                }
+                continue;
+            }
+        }
     }
 
     /// ラベル深度 depth への分岐。関数リターンなら true を返す。
@@ -2934,6 +3083,7 @@ const Fixture = struct {
 
     fn deinit(self: *Fixture) void {
         self.interp.deinit();
+        self.interp.store.deinit();
         self.arena.deinit();
     }
 };
@@ -2953,7 +3103,7 @@ fn makeFixtureTypes(comptime types: []const module.FuncType, comptime func_type_
     const ft = types[func_type_idx];
 
     const st = try a.create(Store);
-    st.* = Store.init(a);
+    st.* = Store.init(testing.allocator);
     const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
 
     // Module の各スライスとバッキング配列はすべて arena に確保し、
@@ -3021,7 +3171,7 @@ fn makeGcFixture(comptime types: []const module.SubType, comptime func_type_idx:
     };
 
     const st = try a.create(Store);
-    st.* = Store.init(a);
+    st.* = Store.init(testing.allocator);
     const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
 
     const types_arr = try a.alloc(module.SubType, types.len);
@@ -3514,6 +3664,7 @@ const CallFixture = struct {
 
     fn deinit(self: *CallFixture) void {
         self.interp.deinit();
+        self.interp.store.deinit();
         self.arena.deinit();
     }
 };
@@ -3531,7 +3682,7 @@ fn makeCallFixture(comptime specs: []const struct {
     const n = specs.len;
 
     const st = try a.create(Store);
-    st.* = Store.init(a);
+    st.* = Store.init(testing.allocator);
     const addrs = try a.alloc(FuncAddr, n);
     const types = try a.alloc(module.SubType, n + 1);
     const funcs = try a.alloc(u32, n);
@@ -3578,6 +3729,330 @@ fn makeCallFixture(comptime specs: []const struct {
 
     const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
     return .{ .arena = arena, .interp = interp, .addrs = addrs };
+}
+
+/// 例外処理（tag / throw / try_table）用 fixture。tag を Store と Instance に登録する。
+/// 単一関数（index 0）。types は型セクション全体、func_type_idx は関数の型 index。
+fn makeExnFixture(
+    comptime types: []const module.FuncType,
+    comptime func_type_idx: usize,
+    comptime tag_types: []const module.TagType,
+    locals: []const module.LocalDecl,
+    code: []const u8,
+) !Fixture {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const ft = types[func_type_idx];
+
+    const st = try a.create(Store);
+    st.* = Store.init(testing.allocator);
+    const func_addr = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = 0 } } });
+
+    const tag_addrs = try a.alloc(store.TagAddr, tag_types.len);
+    for (tag_types, 0..) |tt, i| {
+        tag_addrs[i] = try st.allocateTag(.{ .type = tt });
+    }
+
+    const types_arr = try a.alloc(module.SubType, types.len);
+    for (types, 0..) |t, i| types_arr[i] = .{ .composite = .{ .func = t } };
+    const funcs = try a.alloc(u32, 1);
+    funcs[0] = @intCast(func_type_idx);
+    const bodies = try a.alloc(FunctionBody, 1);
+    bodies[0] = .{ .locals = locals, .code = code };
+    const tags_arr = try a.alloc(module.TagType, tag_types.len);
+    @memcpy(tags_arr, tag_types);
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types_arr,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .tags = tags_arr,
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const inst = try a.create(Instance);
+    const ifuncs = try a.alloc(FuncAddr, 1);
+    ifuncs[0] = func_addr;
+    inst.* = .{
+        .funcs = ifuncs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .tags = tag_addrs,
+        .data = &.{},
+        .elems = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
+    return .{ .arena = arena, .interp = interp };
+}
+
+/// 複数関数＋tag を持つ例外処理 fixture（呼び出し境界をまたぐ伝播テスト用）。
+fn makeCallExnFixture(
+    comptime specs: []const struct {
+        params: []const ValType,
+        results: []const ValType,
+        code: []const u8,
+    },
+    comptime tag_types: []const module.TagType,
+) !CallFixture {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const n = specs.len;
+
+    const st = try a.create(Store);
+    st.* = Store.init(testing.allocator);
+    const addrs = try a.alloc(FuncAddr, n);
+    const types = try a.alloc(module.SubType, n);
+    const funcs = try a.alloc(u32, n);
+    const bodies = try a.alloc(FunctionBody, n);
+    for (0..n) |i| {
+        const ft = module.FuncType{ .params = specs[i].params, .results = specs[i].results };
+        types[i] = .{ .composite = .{ .func = ft } };
+        funcs[i] = @intCast(i);
+        addrs[i] = try st.allocateFunc(.{ .type = ft, .code = .{ .wasm = .{ .module = 0, .func = @intCast(i) } } });
+        bodies[i] = .{ .locals = &.{}, .code = try a.dupe(u8, specs[i].code) };
+    }
+
+    const tag_addrs = try a.alloc(store.TagAddr, tag_types.len);
+    for (tag_types, 0..) |tt, i| {
+        tag_addrs[i] = try st.allocateTag(.{ .type = tt });
+    }
+    const tags_arr = try a.alloc(module.TagType, tag_types.len);
+    @memcpy(tags_arr, tag_types);
+
+    const m = try a.create(Module);
+    m.* = .{
+        .types = types,
+        .imports = &.{},
+        .funcs = funcs,
+        .tables = &.{},
+        .mems = &.{},
+        .globals = &.{},
+        .tags = tags_arr,
+        .exports = &.{},
+        .start = null,
+        .bodies = bodies,
+        .elems = &.{},
+        .data = &.{},
+        .data_count = null,
+    };
+    const modules = try a.alloc(*const Module, 1);
+    modules[0] = m;
+
+    const inst = try a.create(Instance);
+    inst.* = .{
+        .funcs = addrs,
+        .mems = &.{},
+        .globals = &.{},
+        .tables = &.{},
+        .tags = tag_addrs,
+        .data = &.{},
+        .elems = &.{},
+        .exports = &.{},
+        .start = null,
+    };
+    const instances = try a.alloc(*const Instance, 1);
+    instances[0] = inst;
+
+    const interp = Interpreter.init(testing.allocator, st, modules, instances, &.{});
+    return .{ .arena = arena, .interp = interp, .addrs = addrs };
+}
+
+test "throw caught by try_table catch pushes payload" {
+    var fx = try makeExnFixture(
+        &.{.{ .params = &.{}, .results = &.{.i32} }},
+        0,
+        &.{.{ .params = &.{.i32} }},
+        &.{},
+        &.{
+            0x02, 0x7F, // block (result i32)
+            0x1F, 0x40, // try_table
+            0x01, 0x00, 0x00, 0x00, // catch tag=0 label=0
+            0x41, 0x2A, // i32.const 42
+            0x08, 0x00, // throw 0
+            0x0B, // end try_table
+            0x0B, // end block
+            0x0B, // end func
+        },
+    );
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "catch_all catches any exception" {
+    var fx = try makeExnFixture(
+        &.{.{ .params = &.{}, .results = &.{.i32} }},
+        0,
+        &.{.{ .params = &.{.i32} }},
+        &.{},
+        &.{
+            0x02, 0x7F, // block (result i32)
+            0x1F, 0x40, // try_table
+            0x01, 0x02, 0x00, // catch_all label=0
+            0x41, 0x07, // i32.const 7
+            0x08, 0x00, // throw 0
+            0x0B, // end try_table
+            0x0B, // end block
+            0x0B, // end func
+        },
+    );
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+}
+
+test "catch_ref then throw_ref rethrows to outer handler" {
+    // type 0: [] -> [i32]（関数型）、type 1: [] -> [i32 exnref]（内側ブロック型）。
+    // 内側 try_table が catch_ref で [payload, exnref] を積んで内側ブロックへ分岐し、
+    // その後 throw_ref が exnref を再スロー、外側 try_table が捕捉する。
+    const types = [_]module.FuncType{
+        .{ .params = &.{}, .results = &.{.i32} },
+        .{ .params = &.{}, .results = &.{ .i32, .{ .ref = .{ .nullable = true, .heap_type = .exn } } } },
+    };
+    var fx = try makeExnFixture(
+        &types,
+        0,
+        &.{.{ .params = &.{.i32} }},
+        &.{},
+        &.{
+            0x02, 0x7F, // block (result i32) [outer]
+            0x1F, 0x40, // try_table [outer]
+            0x01, 0x00, 0x00, 0x00, // catch tag=0 label=0
+            0x02, 0x01, // block (type 1) [inner]
+            0x1F, 0x40, // try_table [inner]
+            0x01, 0x01, 0x00, 0x00, // catch_ref tag=0 label=0
+            0x41, 0x2A, // i32.const 42
+            0x08, 0x00, // throw 0
+            0x0B, // end inner try_table
+            0x0B, // end inner block
+            0x0A, // throw_ref
+            0x0B, // end outer try_table
+            0x0B, // end outer block
+            0x0B, // end func
+        },
+    );
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "exception propagates across call boundary" {
+    var fx = try makeCallExnFixture(&.{
+        .{
+            .params = &.{},
+            .results = &.{.i32},
+            .code = &.{
+                0x02, 0x7F, // block (result i32)
+                0x1F, 0x40, // try_table
+                0x01, 0x00, 0x00, 0x00, // catch tag=0 label=0
+                0x10, 0x01, // call 1
+                0x0B, // end try_table
+                0x0B, // end block
+                0x0B, // end func
+            },
+        },
+        .{
+            .params = &.{},
+            .results = &.{.i32},
+            .code = &.{
+                0x41, 0x2A, // i32.const 42
+                0x08, 0x00, // throw 0
+                0x0B, // end (unreachable)
+            },
+        },
+    }, &.{.{ .params = &.{.i32} }});
+    defer fx.deinit();
+    const r = try fx.interp.invoke(fx.addrs[0], &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "nested try_table branches past outer handler" {
+    // 内側 try_table の catch ラベル 1 は外側 try_table を跨いで外側ブロックを指す。
+    // 外側 try_table（catch_all）は捕捉されずにスキップされる。
+    var fx = try makeExnFixture(
+        &.{.{ .params = &.{}, .results = &.{.i32} }},
+        0,
+        &.{.{ .params = &.{.i32} }},
+        &.{},
+        &.{
+            0x02, 0x7F, // block (result i32) [outer]
+            0x1F, 0x40, // try_table [outer]
+            0x01, 0x02, 0x00, // catch_all label=0
+            0x02, 0x7F, // block (result i32) [middle]
+            0x1F, 0x40, // try_table [inner]
+            0x01, 0x00, 0x00, 0x01, // catch tag=0 label=1
+            0x41, 0xE3, 0x00, // i32.const 99
+            0x08, 0x00, // throw 0
+            0x0B, // end inner try_table
+            0x0B, // end middle block
+            0x0B, // end outer try_table
+            0x0B, // end outer block
+            0x0B, // end func
+        },
+    );
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 99 }, r[0]);
+}
+
+test "throw inside nested block under try_table branches to outer handler" {
+    // throw が try_table 内のネストしたブロックから発せられた場合、
+    // catch ラベル 0 は try_table の外側のブロックを指す（try_table 自身や
+    // ネストしたブロックを跨いで分岐する）。
+    var fx = try makeExnFixture(
+        &.{.{ .params = &.{}, .results = &.{.i32} }},
+        0,
+        &.{.{ .params = &.{.i32} }},
+        &.{},
+        &.{
+            0x02, 0x7F, // block (result i32) [outer]
+            0x1F, 0x40, // try_table [empty]
+            0x01, 0x00, 0x00, 0x00, // catch tag=0 label=0
+            0x02, 0x7F, // block (result i32) [nested, inside try_table]
+            0x41, 0x2A, // i32.const 42
+            0x08, 0x00, // throw 0
+            0x0B, // end nested block
+            0x0B, // end try_table
+            0x0B, // end outer block
+            0x0B, // end func
+        },
+    );
+    defer fx.deinit();
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 42 }, r[0]);
+}
+
+test "uncaught exception traps" {
+    var fx = try makeExnFixture(
+        &.{.{ .params = &.{}, .results = &.{.i32} }},
+        0,
+        &.{.{ .params = &.{.i32} }},
+        &.{},
+        &.{ 0x41, 0x2A, 0x08, 0x00, 0x0B }, // i32.const 42; throw 0; end
+    );
+    defer fx.deinit();
+    try testing.expectError(error.UncaughtException, fx.interp.invoke(0, &.{}));
 }
 
 test "call invokes another function" {
@@ -6423,6 +6898,7 @@ const HostCallFixture = struct {
 
     fn deinit(self: *HostCallFixture) void {
         self.interp.deinit();
+        self.interp.store.deinit();
         self.arena.deinit();
     }
 };
@@ -6445,7 +6921,7 @@ fn makeHostCallFixture(
     const n = specs.len;
 
     const st = try a.create(Store);
-    st.* = Store.init(a);
+    st.* = Store.init(testing.allocator);
     const addrs = try a.alloc(FuncAddr, n + 1);
     const types = try a.alloc(module.SubType, n);
     const funcs = try a.alloc(u32, n);

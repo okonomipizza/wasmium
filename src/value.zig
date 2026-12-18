@@ -182,6 +182,8 @@ pub const ValueTag = enum(u8) {
     array_ref,
     /// 31 ビット整数参照（下位 31 ビットのみ使用）。
     i31,
+    /// 例外（exn）インスタンス参照（`store.ExnAddr`）。
+    exnref,
 };
 
 /// 実行時の値。タグが `ValueTag` の tagged union。
@@ -205,6 +207,8 @@ pub const Value = union(ValueTag) {
     array_ref: ?store.ArrayAddr,
     /// 31 ビット整数参照。下位 31 ビットを符号なしで保持する。
     i31: u31,
+    /// 例外（exn）インスタンス参照。null は ref.null（funcref null）で表す。
+    exnref: ?store.ExnAddr,
 
     /// この値の型を返す（参照型は null 許容の funcref / externref として扱う）。
     pub fn valType(self: Value) ValType {
@@ -219,6 +223,7 @@ pub const Value = union(ValueTag) {
             .struct_ref => ValType{ .ref = .{ .nullable = true, .heap_type = .struct_ } },
             .array_ref => ValType{ .ref = .{ .nullable = true, .heap_type = .array } },
             .i31 => ValType{ .ref = .{ .nullable = true, .heap_type = .i31 } },
+            .exnref => ValType{ .ref = .{ .nullable = true, .heap_type = .exn } },
         };
     }
 
@@ -241,6 +246,7 @@ pub const Value = union(ValueTag) {
             .struct_ref => |v| v == other.struct_ref,
             .array_ref => |v| v == other.array_ref,
             .i31 => |v| v == other.i31,
+            .exnref => |v| v == other.exnref,
         };
     }
 
@@ -270,6 +276,9 @@ pub const Value = union(ValueTag) {
                 if (v) |a| try writer.print("array_ref({d})", .{a}) else try writer.writeAll("array_ref(null)");
             },
             .i31 => |v| try writer.print("i31({d})", .{v}),
+            .exnref => |v| {
+                if (v) |a| try writer.print("exnref({d})", .{a}) else try writer.writeAll("exnref(null)");
+            },
         }
     }
 };

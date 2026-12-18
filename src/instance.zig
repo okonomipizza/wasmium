@@ -13,6 +13,7 @@ const GlobalAddr = store.GlobalAddr;
 const TableAddr = store.TableAddr;
 const DataAddr = store.DataAddr;
 const ElemAddr = store.ElemAddr;
+const TagAddr = store.TagAddr;
 
 pub const Error = error{
     /// 解決済みインポートの個数が module.imports と一致しない。
@@ -25,6 +26,7 @@ pub const Error = error{
     InvalidFuncIndex,
     InvalidGlobalIndex,
     InvalidTableIndex,
+    InvalidTagIndex,
     /// グローバル初期化式が不正（const 式以外の命令）。
     InvalidConstExpr,
     /// 初期化式のヒープ型・値型が不正。
@@ -51,6 +53,7 @@ pub const Extern = union(enum) {
     mem: MemAddr,
     global: GlobalAddr,
     table: TableAddr,
+    tag: TagAddr,
 };
 
 /// 解決済みエクスポート（名前 → 外部値）。
@@ -69,6 +72,7 @@ pub const Instance = struct {
     mems: []const MemAddr,
     globals: []const GlobalAddr,
     tables: []const TableAddr,
+    tags: []const TagAddr = &.{},
     data: []const DataAddr,
     elems: []const ElemAddr,
     exports: []const ExportInst,
@@ -82,6 +86,7 @@ pub const Instance = struct {
         alloc.free(self.mems);
         alloc.free(self.globals);
         alloc.free(self.tables);
+        alloc.free(self.tags);
         alloc.free(self.data);
         alloc.free(self.elems);
         alloc.free(self.exports);
@@ -111,12 +116,14 @@ pub fn instantiate(
     var imported_mems: usize = 0;
     var imported_globals: usize = 0;
     var imported_tables: usize = 0;
+    var imported_tags: usize = 0;
     for (m.imports) |imp| {
         switch (imp.desc) {
             .func => imported_funcs += 1,
             .mem => imported_mems += 1,
             .global => imported_globals += 1,
             .table => imported_tables += 1,
+            .tag => imported_tags += 1,
         }
     }
 
@@ -141,6 +148,8 @@ pub fn instantiate(
     errdefer alloc.free(globals);
     const tables = try alloc.alloc(TableAddr, imported_tables + m.tables.len);
     errdefer alloc.free(tables);
+    const tags = try alloc.alloc(TagAddr, imported_tags + m.tags.len);
+    errdefer alloc.free(tags);
     const data = try alloc.alloc(DataAddr, m.data.len);
     errdefer alloc.free(data);
     const elems = try alloc.alloc(ElemAddr, m.elems.len);
@@ -151,6 +160,7 @@ pub fn instantiate(
     var mi: usize = 0;
     var gi: usize = 0;
     var ti: usize = 0;
+    var tai: usize = 0;
     for (m.imports, imports) |imp, ext| {
         switch (imp.desc) {
             .func => {
@@ -172,6 +182,11 @@ pub fn instantiate(
                 if (std.meta.activeTag(ext) != .table) return error.ImportKindMismatch;
                 tables[ti] = ext.table;
                 ti += 1;
+            },
+            .tag => {
+                if (std.meta.activeTag(ext) != .tag) return error.ImportKindMismatch;
+                tags[tai] = ext.tag;
+                tai += 1;
             },
         }
     }
@@ -201,6 +216,11 @@ pub fn instantiate(
     // 定義テーブルを割り当てる（初期要素は null）。
     for (m.tables, 0..) |tt, i| {
         tables[imported_tables + i] = try st.allocateTableInModule(tt, m.types);
+    }
+
+    // 定義タグを割り当てる。
+    for (m.tags, 0..) |tt, i| {
+        tags[imported_tags + i] = try st.allocateTag(.{ .type = tt });
     }
 
     // 要素セグメントを実体化する（index 空間を確立）。
@@ -318,7 +338,7 @@ pub fn instantiate(
     const exports = try alloc.alloc(ExportInst, m.exports.len);
     errdefer alloc.free(exports);
     for (m.exports, 0..) |e, i| {
-        exports[i] = .{ .name = e.name, .value = try resolveExport(funcs, mems, globals, tables, e) };
+        exports[i] = .{ .name = e.name, .value = try resolveExport(funcs, mems, globals, tables, tags, e) };
     }
 
     // start 関数を解決する。
@@ -332,6 +352,7 @@ pub fn instantiate(
         .mems = mems,
         .globals = globals,
         .tables = tables,
+        .tags = tags,
         .data = data,
         .elems = elems,
         .exports = exports,
@@ -344,6 +365,7 @@ fn resolveExport(
     mems: []const MemAddr,
     globals: []const GlobalAddr,
     tables: []const TableAddr,
+    tags: []const TagAddr,
     e: module.Export,
 ) Error!Extern {
     return switch (e.desc) {
@@ -362,6 +384,10 @@ fn resolveExport(
         .table => |idx| blk: {
             if (idx >= tables.len) return error.InvalidTableIndex;
             break :blk .{ .table = tables[idx] };
+        },
+        .tag => |idx| blk: {
+            if (idx >= tags.len) return error.InvalidTagIndex;
+            break :blk .{ .tag = tags[idx] };
         },
     };
 }

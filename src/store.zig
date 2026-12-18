@@ -5,6 +5,7 @@ const value = @import("value.zig");
 const FuncType = module.FuncType;
 const MemType = module.MemType;
 const TableType = module.TableType;
+const TagType = module.TagType;
 const Value = value.Value;
 const ValType = value.ValType;
 
@@ -21,6 +22,8 @@ pub const DataAddr = u32;
 pub const ElemAddr = u32;
 pub const StructAddr = u32;
 pub const ArrayAddr = u32;
+pub const TagAddr = u32;
+pub const ExnAddr = u32;
 
 const TableElementsKind = enum { funcs, externs, values };
 
@@ -87,6 +90,18 @@ pub const ArrayInst = struct {
     elements: []Value,
 };
 
+/// タグインスタンス。型（params のみ）を保持する。
+pub const TagInst = struct {
+    type: TagType,
+};
+
+/// 例外（exn）オブジェクト。投げられた例外は tag アドレス＋payload を持つ。
+/// GC 導入までの暫定表現として Store 管理のアドレス空間に置く。
+pub const ExnInst = struct {
+    tag: TagAddr,
+    payload: []Value,
+};
+
 /// テーブルインスタンス。`type.elem_type` に応じて funcref / externref /
 /// GC 参照の要素列を保持する（テーブルは単一の要素型に固定される）。
 pub const TableInst = struct {
@@ -138,6 +153,8 @@ pub const Store = struct {
     elems: std.ArrayList(ElemInst),
     structs: std.ArrayList(StructInst),
     arrays: std.ArrayList(ArrayInst),
+    tags: std.ArrayList(TagInst),
+    exns: std.ArrayList(ExnInst),
     /// `extern.convert_any` で作った externref から元の anyref を復元するための
     /// ボックス列。ホストの externref と区別するため、ポインタはこの列の
     /// 要素アドレスを使う。
@@ -160,6 +177,8 @@ pub const Store = struct {
             .elems = .empty,
             .structs = .empty,
             .arrays = .empty,
+            .tags = .empty,
+            .exns = .empty,
             .extern_boxes = .empty,
             .type_arena = std.heap.ArenaAllocator.init(alloc),
         };
@@ -185,6 +204,9 @@ pub const Store = struct {
         for (self.arrays.items) |a| {
             self.alloc.free(a.elements);
         }
+        for (self.exns.items) |e| {
+            self.alloc.free(e.payload);
+        }
         for (self.extern_boxes.items) |b| {
             self.alloc.destroy(b);
         }
@@ -196,6 +218,8 @@ pub const Store = struct {
         self.elems.deinit(self.alloc);
         self.structs.deinit(self.alloc);
         self.arrays.deinit(self.alloc);
+        self.tags.deinit(self.alloc);
+        self.exns.deinit(self.alloc);
         self.extern_boxes.deinit(self.alloc);
         self.type_arena.deinit();
     }
@@ -336,6 +360,21 @@ pub const Store = struct {
         return @intCast(self.arrays.items.len - 1);
     }
 
+    /// タグインスタンスを追加し、そのアドレスを返す。
+    pub fn allocateTag(self: *Store, inst: TagInst) std.mem.Allocator.Error!TagAddr {
+        try self.tags.append(self.alloc, inst);
+        return @intCast(self.tags.items.len - 1);
+    }
+
+    /// 例外（exn）オブジェクトを追加し、そのアドレスを返す。
+    /// payload は Store 所有の複製として確保する。
+    pub fn allocateExn(self: *Store, tag_addr: TagAddr, payload: []const Value) std.mem.Allocator.Error!ExnAddr {
+        const owned = try self.alloc.dupe(Value, payload);
+        errdefer self.alloc.free(owned);
+        try self.exns.append(self.alloc, .{ .tag = tag_addr, .payload = owned });
+        return @intCast(self.exns.items.len - 1);
+    }
+
     /// anyref を externref としてラップする。返すポインタは Store が所有する。
     pub fn wrapExtern(self: *Store, v: Value) std.mem.Allocator.Error!*anyopaque {
         const box = try self.alloc.create(Value);
@@ -365,6 +404,8 @@ pub const Store = struct {
         elems_len: usize,
         structs_len: usize,
         arrays_len: usize,
+        tags_len: usize,
+        exns_len: usize,
         extern_boxes_len: usize,
     ) void {
         for (self.mems.items[mems_len..]) |m| self.alloc.free(m.data);
@@ -373,6 +414,7 @@ pub const Store = struct {
         for (self.elems.items[elems_len..]) |e| self.alloc.free(e.funcs);
         for (self.structs.items[structs_len..]) |s| self.alloc.free(s.fields);
         for (self.arrays.items[arrays_len..]) |a| self.alloc.free(a.elements);
+        for (self.exns.items[exns_len..]) |e| self.alloc.free(e.payload);
         for (self.extern_boxes.items[extern_boxes_len..]) |b| self.alloc.destroy(b);
         self.funcs.shrinkRetainingCapacity(funcs_len);
         self.mems.shrinkRetainingCapacity(mems_len);
@@ -382,6 +424,8 @@ pub const Store = struct {
         self.elems.shrinkRetainingCapacity(elems_len);
         self.structs.shrinkRetainingCapacity(structs_len);
         self.arrays.shrinkRetainingCapacity(arrays_len);
+        self.tags.shrinkRetainingCapacity(tags_len);
+        self.exns.shrinkRetainingCapacity(exns_len);
         self.extern_boxes.shrinkRetainingCapacity(extern_boxes_len);
     }
 
@@ -391,6 +435,14 @@ pub const Store = struct {
 
     pub fn array(self: *Store, addr: ArrayAddr) *ArrayInst {
         return &self.arrays.items[addr];
+    }
+
+    pub fn tag(self: *Store, addr: TagAddr) *TagInst {
+        return &self.tags.items[addr];
+    }
+
+    pub fn exn(self: *Store, addr: ExnAddr) *ExnInst {
+        return &self.exns.items[addr];
     }
 
     pub fn func(self: *Store, addr: FuncAddr) *FuncInst {
@@ -577,7 +629,7 @@ test "rollbackTo removes added entries" {
     try testing.expectEqual(@as(usize, 1), s.arrays.items.len);
     try testing.expectEqual(@as(usize, 1), s.extern_boxes.items.len);
 
-    s.rollbackTo(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    s.rollbackTo(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     try testing.expectEqual(@as(usize, 0), s.funcs.items.len);
     try testing.expectEqual(@as(usize, 0), s.mems.items.len);

@@ -34,7 +34,9 @@ pub const magic: []const u8 = "wsmp";
 ///         Value に struct_ref / array_ref / i31 タグを追加）。
 ///         payload 配置が非互換なため、旧バージョンの snapshot は
 ///         `error.UnsupportedVersion` で明示的に拒否する（互換リーダは持たない）。
-pub const format_version: u32 = 7;
+///   - v8: exception handling 対応（Store に tag/exn 列を追加、
+///         Module に tags を追加、Value に exnref タグを追加）。
+pub const format_version: u32 = 8;
 
 /// ヘッダの TLV セクション種別。
 const SECTION_ENGINE_VERSION: u8 = 1;
@@ -49,16 +51,19 @@ const IMPORT_FUNC: u8 = 0;
 const IMPORT_TABLE: u8 = 1;
 const IMPORT_MEM: u8 = 2;
 const IMPORT_GLOBAL: u8 = 3;
+const IMPORT_TAG: u8 = 4;
 
 const EXPORT_FUNC: u8 = 0;
 const EXPORT_TABLE: u8 = 1;
 const EXPORT_MEM: u8 = 2;
 const EXPORT_GLOBAL: u8 = 3;
+const EXPORT_TAG: u8 = 4;
 
 const EXTERN_FUNC: u8 = 0;
 const EXTERN_MEM: u8 = 1;
 const EXTERN_GLOBAL: u8 = 2;
 const EXTERN_TABLE: u8 = 3;
+const EXTERN_TAG: u8 = 4;
 
 /// デシリアライズのエラー。入力は「信用できないバイト列」として扱い、
 /// 不正があれば error を返す（panic しない）。
@@ -240,6 +245,23 @@ fn writeStoreBody(w: *Writer, s: *const Store) SerializeError!void {
         try w.int(u32, @intCast(arr.elements.len));
         for (arr.elements) |av| try writeValue(w, av);
     }
+
+    try w.int(u32, @intCast(s.tags.items.len));
+    for (s.tags.items) |t| try writeTag(w, t);
+
+    try w.int(u32, @intCast(s.exns.items.len));
+    for (s.exns.items) |e| try writeExn(w, e);
+}
+
+fn writeTag(w: *Writer, t: store.TagInst) std.mem.Allocator.Error!void {
+    try w.int(u32, @intCast(t.type.params.len));
+    for (t.type.params) |p| try writeValType(w, p);
+}
+
+fn writeExn(w: *Writer, e: store.ExnInst) SerializeError!void {
+    try w.int(u32, e.tag);
+    try w.int(u32, @intCast(e.payload.len));
+    for (e.payload) |v| try writeValue(w, v);
 }
 
 fn writeFunc(w: *Writer, f: store.FuncInst) std.mem.Allocator.Error!void {
@@ -437,6 +459,14 @@ fn writeValue(w: *Writer, v: Value) SerializeError!void {
             }
         },
         .i31 => |x| try w.int(u32, @as(u32, x) & 0x7FFFFFFF),
+        .exnref => |a| {
+            if (a) |addr| {
+                try w.byte(1);
+                try w.int(u32, addr);
+            } else {
+                try w.byte(0);
+            }
+        },
     }
 }
 
@@ -629,6 +659,18 @@ fn readStoreBody(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeErr
     while (i < arrays_len) : (i += 1) {
         try readArray(alloc, r, s);
     }
+
+    const tags_len = try r.int(u32);
+    i = 0;
+    while (i < tags_len) : (i += 1) {
+        try readTag(alloc, r, s);
+    }
+
+    const exns_len = try r.int(u32);
+    i = 0;
+    while (i < exns_len) : (i += 1) {
+        try readExn(alloc, r, s);
+    }
 }
 
 fn readFunc(a: std.mem.Allocator, r: *Reader) DeserializeError!store.FuncInst {
@@ -697,6 +739,7 @@ fn readValue(r: *Reader) DeserializeError!Value {
             if (raw > 0x7FFFFFFF) return error.InvalidValType;
             break :blk Value{ .i31 = @intCast(raw) };
         },
+        @intFromEnum(ValueTag.exnref) => Value{ .exnref = if (try r.boolean()) try r.int(u32) else null },
         else => error.InvalidValType,
     };
 }
@@ -766,6 +809,23 @@ fn readArray(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!v
     try s.arrays.append(alloc, .{ .module_idx = module_idx, .type_idx = type_idx, .elements = elements });
 }
 
+fn readTag(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
+    const n = try r.count();
+    // タグ型 params も関数型と同様、Store 所有の type_arena に読む（借用しない）。
+    const params = try s.type_arena.allocator().alloc(ValType, n);
+    for (params) |*p| p.* = try readValType(r);
+    try s.tags.append(alloc, .{ .type = .{ .params = params } });
+}
+
+fn readExn(alloc: std.mem.Allocator, r: *Reader, s: *Store) DeserializeError!void {
+    const tag = try r.int(u32);
+    const n = try r.count();
+    const payload = try alloc.alloc(Value, n);
+    errdefer alloc.free(payload);
+    for (payload) |*p| p.* = try readValue(r);
+    try s.exns.append(alloc, .{ .tag = tag, .payload = payload });
+}
+
 // ---- Module / Instance / WasiCtx の直列化 ---------------------------------
 
 /// 長さ付きバイト列（文字列・生バイト列の両方に使う）。
@@ -804,6 +864,10 @@ fn writeImportDesc(w: *Writer, d: module.ImportDesc) std.mem.Allocator.Error!voi
             try w.byte(IMPORT_GLOBAL);
             try writeGlobalType(w, gt);
         },
+        .tag => |t| {
+            try w.byte(IMPORT_TAG);
+            try w.int(u32, t);
+        },
     }
 }
 
@@ -825,6 +889,10 @@ fn writeExportDesc(w: *Writer, d: module.ExportDesc) std.mem.Allocator.Error!voi
             try w.byte(EXPORT_GLOBAL);
             try w.int(u32, i);
         },
+        .tag => |i| {
+            try w.byte(EXPORT_TAG);
+            try w.int(u32, i);
+        },
     }
 }
 
@@ -844,6 +912,10 @@ fn writeExtern(w: *Writer, e: instance.Extern) std.mem.Allocator.Error!void {
         },
         .table => |a| {
             try w.byte(EXTERN_TABLE);
+            try w.int(u32, a);
+        },
+        .tag => |a| {
+            try w.byte(EXTERN_TAG);
             try w.int(u32, a);
         },
     }
@@ -938,6 +1010,12 @@ fn writeModuleBody(w: *Writer, m: *const Module) std.mem.Allocator.Error!void {
     } else {
         try w.byte(0);
     }
+
+    try w.int(u32, @intCast(m.tags.len));
+    for (m.tags) |t| {
+        try w.int(u32, @intCast(t.params.len));
+        for (t.params) |p| try writeValType(w, p);
+    }
 }
 
 /// Instance の解決済みマッピング・exports・start を書く。
@@ -947,6 +1025,7 @@ fn writeInstanceBody(w: *Writer, inst: *const Instance) std.mem.Allocator.Error!
     try writeU32Slice(w, inst.mems);
     try writeU32Slice(w, inst.globals);
     try writeU32Slice(w, inst.tables);
+    try writeU32Slice(w, inst.tags);
     try writeU32Slice(w, inst.data);
     try writeU32Slice(w, inst.elems);
 
@@ -1047,6 +1126,7 @@ fn readImportDesc(r: *Reader) DeserializeError!module.ImportDesc {
         } },
         IMPORT_MEM => .{ .mem = .{ .limits = try readLimits(r) } },
         IMPORT_GLOBAL => .{ .global = try readGlobalType(r) },
+        IMPORT_TAG => .{ .tag = try r.int(u32) },
         else => error.InvalidImportTag,
     };
 }
@@ -1057,6 +1137,7 @@ fn readExportDesc(r: *Reader) DeserializeError!module.ExportDesc {
         EXPORT_TABLE => .{ .table = try r.int(u32) },
         EXPORT_MEM => .{ .mem = try r.int(u32) },
         EXPORT_GLOBAL => .{ .global = try r.int(u32) },
+        EXPORT_TAG => .{ .tag = try r.int(u32) },
         else => error.InvalidExportTag,
     };
 }
@@ -1067,6 +1148,7 @@ fn readExtern(r: *Reader) DeserializeError!instance.Extern {
         EXTERN_MEM => .{ .mem = try r.int(u32) },
         EXTERN_GLOBAL => .{ .global = try r.int(u32) },
         EXTERN_TABLE => .{ .table = try r.int(u32) },
+        EXTERN_TAG => .{ .tag = try r.int(u32) },
         else => error.InvalidExternTag,
     };
 }
@@ -1152,6 +1234,14 @@ fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
 
     const data_count = if (try r.boolean()) try r.int(u32) else null;
 
+    const tags = try a.alloc(module.TagType, try r.count());
+    for (tags) |*t| {
+        const n = try r.count();
+        const params = try a.alloc(ValType, n);
+        for (params) |*p| p.* = try readValType(r);
+        t.* = .{ .params = params };
+    }
+
     return .{
         .types = types,
         .rec_groups = rec_groups,
@@ -1160,6 +1250,7 @@ fn readModuleBody(a: std.mem.Allocator, r: *Reader) DeserializeError!Module {
         .tables = tables,
         .mems = mems,
         .globals = globals,
+        .tags = tags,
         .exports = exports,
         .start = start,
         .bodies = bodies,
@@ -1180,6 +1271,8 @@ fn readInstanceBody(alloc: std.mem.Allocator, r: *Reader, m: *const Module) Dese
     errdefer alloc.free(globals);
     const tables = try readU32Slice(alloc, r);
     errdefer alloc.free(tables);
+    const tags = try readU32Slice(alloc, r);
+    errdefer alloc.free(tags);
     const data = try readU32Slice(alloc, r);
     errdefer alloc.free(data);
     const elems = try readU32Slice(alloc, r);
@@ -1199,6 +1292,7 @@ fn readInstanceBody(alloc: std.mem.Allocator, r: *Reader, m: *const Module) Dese
         .mems = mems,
         .globals = globals,
         .tables = tables,
+        .tags = tags,
         .data = data,
         .elems = elems,
         .exports = exports,
@@ -1462,18 +1556,21 @@ fn validateEngine(alloc: std.mem.Allocator, s: *const Store, loaded: []const Loa
         var imported_mems: usize = 0;
         var imported_globals: usize = 0;
         var imported_tables: usize = 0;
+        var imported_tags: usize = 0;
         for (m.imports) |imp| {
             switch (imp.desc) {
                 .func => imported_funcs += 1,
                 .mem => imported_mems += 1,
                 .global => imported_globals += 1,
                 .table => imported_tables += 1,
+                .tag => imported_tags += 1,
             }
         }
         if (inst.funcs.len != imported_funcs + m.funcs.len) return error.InvalidMappingLength;
         if (inst.mems.len != imported_mems + m.mems.len) return error.InvalidMappingLength;
         if (inst.globals.len != imported_globals + m.globals.len) return error.InvalidMappingLength;
         if (inst.tables.len != imported_tables + m.tables.len) return error.InvalidMappingLength;
+        if (inst.tags.len != imported_tags + m.tags.len) return error.InvalidMappingLength;
         if (inst.data.len != m.data.len) return error.InvalidMappingLength;
         if (inst.elems.len != m.elems.len) return error.InvalidMappingLength;
         if (m.data_count) |dc| {
@@ -1485,6 +1582,7 @@ fn validateEngine(alloc: std.mem.Allocator, s: *const Store, loaded: []const Loa
         for (inst.mems) |a| if (a >= s.mems.items.len) return error.InvalidAddress;
         for (inst.globals) |a| if (a >= s.globals.items.len) return error.InvalidAddress;
         for (inst.tables) |a| if (a >= s.tables.items.len) return error.InvalidAddress;
+        for (inst.tags) |a| if (a >= s.tags.items.len) return error.InvalidAddress;
         for (inst.data) |a| if (a >= s.datas.items.len) return error.InvalidAddress;
         for (inst.elems) |a| if (a >= s.elems.items.len) return error.InvalidAddress;
 
@@ -1676,6 +1774,7 @@ fn validateExtern(s: *const Store, e: instance.Extern) DeserializeError!void {
         .mem => |a| if (a >= s.mems.items.len) return error.InvalidAddress,
         .global => |a| if (a >= s.globals.items.len) return error.InvalidAddress,
         .table => |a| if (a >= s.tables.items.len) return error.InvalidAddress,
+        .tag => |a| if (a >= s.tags.items.len) return error.InvalidAddress,
     }
 }
 
@@ -1689,6 +1788,9 @@ fn validateValue(s: *const Store, v: Value) DeserializeError!void {
         },
         .array_ref => |maybe_addr| if (maybe_addr) |a| {
             if (a >= s.arrays.items.len) return error.InvalidAddress;
+        },
+        .exnref => |maybe_addr| if (maybe_addr) |a| {
+            if (a >= s.exns.items.len) return error.InvalidAddress;
         },
         .externref => return error.InvalidValType,
         .i31 => {},
@@ -1745,6 +1847,10 @@ fn validateModuleDeclarations(m: *const Module) DeserializeError!void {
             .table => |tt| try validateValTypeIndices(m.types, tt.elem_type),
             .global => |gt| try validateValTypeIndices(m.types, gt.val_type),
             .mem => {},
+            .tag => |ti| {
+                if (ti >= m.types.len) return error.InvalidTypeIndex;
+                if (!m.types[ti].isFunc()) return error.InvalidTypeIndex;
+            },
         }
     }
     for (m.tables) |tt| try validateValTypeIndices(m.types, tt.elem_type);
@@ -2231,6 +2337,35 @@ test "roundtrip store preserves all fields" {
     try testing.expectEqualSlices(?store.FuncAddr, s.tables.items[0].elements.funcs, d.tables.items[0].elements.funcs);
 }
 
+test "roundtrip store preserves tags and exns" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    const tag0 = try s.allocateTag(.{ .type = .{ .params = &.{ .i32, .i64 } } });
+    const tag1 = try s.allocateTag(.{ .type = .{ .params = &.{} } });
+
+    _ = try s.allocateExn(tag0, &.{ .{ .i32 = 42 }, .{ .i64 = -7 } });
+    _ = try s.allocateExn(tag1, &.{});
+
+    const bytes = try serializeStore(testing.allocator, &s);
+    defer testing.allocator.free(bytes);
+
+    var d = try deserializeStore(testing.allocator, bytes);
+    defer d.deinit();
+
+    try testing.expectEqual(s.tags.items.len, d.tags.items.len);
+    try testing.expect(s.tags.items[0].type.eql(d.tags.items[0].type));
+    try testing.expect(s.tags.items[1].type.eql(d.tags.items[1].type));
+
+    try testing.expectEqual(s.exns.items.len, d.exns.items.len);
+    try testing.expectEqual(s.exns.items[0].tag, d.exns.items[0].tag);
+    try testing.expectEqual(s.exns.items[1].tag, d.exns.items[1].tag);
+    for (s.exns.items[0].payload, d.exns.items[0].payload) |sv, dv| {
+        try testing.expect(sv.eql(dv));
+    }
+    try testing.expectEqual(@as(usize, 0), d.exns.items[1].payload.len);
+}
+
 test "roundtrip preserves memory64/table64 addr_type" {
     var s = Store.init(testing.allocator);
     defer s.deinit();
@@ -2393,7 +2528,9 @@ test "deserialize rejects trailing data inside payload" {
     var payload = std.ArrayList(u8).empty;
     defer payload.deinit(testing.allocator);
     var pw = Writer{ .alloc = testing.allocator, .list = &payload };
-    // 空の store body（8 リストとも長さ 0）+ 余分な 1 バイト。
+    // 空の store body（10 リストとも長さ 0）+ 余分な 1 バイト。
+    try pw.int(u32, 0);
+    try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
@@ -2442,10 +2579,12 @@ test "unknown TLV section is skipped" {
     try w.int(u32, @intCast(header.items.len));
     try w.bytes(header.items);
 
-    // 空の Store（8 リストとも長さ 0）。
+    // 空の Store（10 リストとも長さ 0）。
     var payload = std.ArrayList(u8).empty;
     defer payload.deinit(testing.allocator);
     var pw = Writer{ .alloc = testing.allocator, .list = &payload };
+    try pw.int(u32, 0);
+    try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
     try pw.int(u32, 0);
@@ -2626,7 +2765,7 @@ test "module body roundtrip preserves rec groups and typed references" {
 }
 
 test "readValue rejects invalid tag" {
-    var r = Reader{ .bytes = &.{10} };
+    var r = Reader{ .bytes = &.{11} };
     try testing.expectError(error.InvalidValType, readValue(&r));
 }
 
@@ -2720,6 +2859,7 @@ fn buildStoreAndLoaded(alloc: std.mem.Allocator) !struct { store: Store, loaded:
         .mems = imems,
         .globals = iglobals,
         .tables = itables,
+        .tags = &.{},
         .data = idata,
         .elems = ielems,
         .exports = iexports,
@@ -3234,6 +3374,7 @@ test "validateImportedGlobalAndTableTypes rejects cross-module type mismatches" 
         .mems = &.{},
         .globals = iglobals0,
         .tables = itables0,
+        .tags = &.{},
         .data = &.{},
         .elems = &.{},
         .exports = &.{},
