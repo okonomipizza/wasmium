@@ -317,85 +317,22 @@ pub const Interpreter = struct {
                     }
                 },
                 .call => |func_idx| {
-                    const funcs = self.frames.items[self.frames.items.len - 1].inst.funcs;
-                    if (func_idx >= funcs.len) return error.InvalidFuncIndex;
-                    const callee = funcs[func_idx];
-                    const n = self.store.func(callee).type.params.len;
-                    const call_args = try self.popArgs(a, n);
-                    try self.enterFunction(a, callee, call_args);
+                    if (try self.doCall(a, func_idx, false)) return;
                 },
                 .call_indirect => |ci| {
-                    const frame = &self.frames.items[self.frames.items.len - 1];
-                    const mod = self.modules[frame.module_idx];
-                    if (ci.type_idx >= mod.types.len) return error.InvalidTypeIndex;
-                    const expected = mod.funcType(ci.type_idx) orelse return error.InvalidTypeIndex;
-
-                    if (ci.table_idx >= frame.inst.tables.len) return error.InvalidTableIndex;
-                    const table = self.store.table(frame.inst.tables[ci.table_idx]);
-                    const elements = switch (table.elements) {
-                        .funcs => |es| es,
-                        .externs, .values => return error.IndirectCallTypeMismatch,
-                    };
-
-                    // 要素インデックスを pop（引数の上に積まれている）。
-                    const idx: u64 = self.popAddr(table.type.limits.addr_type);
-                    if (idx >= elements.len) return error.UndefinedElement;
-                    const callee = elements[@intCast(idx)] orelse return error.UndefinedElement;
-
-                    if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
-
-                    const n = expected.params.len;
-                    const call_args = try self.popArgs(a, n);
-                    try self.enterFunction(a, callee, call_args);
+                    if (try self.doCallIndirect(a, ci, false)) return;
                 },
                 .return_call => |func_idx| {
-                    const funcs = self.frames.items[self.frames.items.len - 1].inst.funcs;
-                    if (func_idx >= funcs.len) return error.InvalidFuncIndex;
-                    const callee = funcs[func_idx];
-                    const n = self.store.func(callee).type.params.len;
-                    const call_args = try self.popArgs(a, n);
-                    if (try self.tailCall(a, callee, call_args)) return;
+                    if (try self.doCall(a, func_idx, true)) return;
                 },
                 .return_call_indirect => |ci| {
-                    const frame = &self.frames.items[self.frames.items.len - 1];
-                    const mod = self.modules[frame.module_idx];
-                    if (ci.type_idx >= mod.types.len) return error.InvalidTypeIndex;
-                    const expected = mod.funcType(ci.type_idx) orelse return error.InvalidTypeIndex;
-
-                    if (ci.table_idx >= frame.inst.tables.len) return error.InvalidTableIndex;
-                    const table = self.store.table(frame.inst.tables[ci.table_idx]);
-                    const elements = switch (table.elements) {
-                        .funcs => |es| es,
-                        .externs, .values => return error.IndirectCallTypeMismatch,
-                    };
-
-                    const idx: u64 = self.popAddr(table.type.limits.addr_type);
-                    if (idx >= elements.len) return error.UndefinedElement;
-                    const callee = elements[@intCast(idx)] orelse return error.UndefinedElement;
-
-                    if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
-
-                    const n = expected.params.len;
-                    const call_args = try self.popArgs(a, n);
-                    if (try self.tailCall(a, callee, call_args)) return;
+                    if (try self.doCallIndirect(a, ci, true)) return;
                 },
                 .call_ref => |type_idx| {
-                    const frame = &self.frames.items[self.frames.items.len - 1];
-                    const mod = self.modules[frame.module_idx];
-                    const expected = mod.funcType(type_idx) orelse return error.InvalidTypeIndex;
-                    const callee = try self.popFuncRef();
-                    if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
-                    const call_args = try self.popArgs(a, expected.params.len);
-                    try self.enterFunction(a, callee, call_args);
+                    if (try self.doCallRef(a, type_idx, false)) return;
                 },
                 .return_call_ref => |type_idx| {
-                    const frame = &self.frames.items[self.frames.items.len - 1];
-                    const mod = self.modules[frame.module_idx];
-                    const expected = mod.funcType(type_idx) orelse return error.InvalidTypeIndex;
-                    const callee = try self.popFuncRef();
-                    if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
-                    const call_args = try self.popArgs(a, expected.params.len);
-                    if (try self.tailCall(a, callee, call_args)) return;
+                    if (try self.doCallRef(a, type_idx, true)) return;
                 },
 
                 // parametric
@@ -1115,6 +1052,60 @@ pub const Interpreter = struct {
         // ホスト関数: F のメモリ文脈で実行し、結果を残して F を抜ける。
         try self.enterFunction(a, callee, args);
         return self.leaveFunction();
+    }
+
+    /// call / return_call 共通。`tail` は末尾呼び出し（return_call）を表す。
+    /// ルートフレームが戻って run を抜けるべき場合は true を返す。
+    fn doCall(self: *Interpreter, a: std.mem.Allocator, func_idx: u32, tail: bool) Error!bool {
+        const funcs = self.frames.items[self.frames.items.len - 1].inst.funcs;
+        if (func_idx >= funcs.len) return error.InvalidFuncIndex;
+        const callee = funcs[func_idx];
+        const n = self.store.func(callee).type.params.len;
+        const call_args = try self.popArgs(a, n);
+        if (tail) return self.tailCall(a, callee, call_args);
+        try self.enterFunction(a, callee, call_args);
+        return false;
+    }
+
+    /// call_indirect / return_call_indirect 共通。
+    fn doCallIndirect(self: *Interpreter, a: std.mem.Allocator, ci: instr.CallIndirect, tail: bool) Error!bool {
+        const frame = &self.frames.items[self.frames.items.len - 1];
+        const mod = self.modules[frame.module_idx];
+        if (ci.type_idx >= mod.types.len) return error.InvalidTypeIndex;
+        const expected = mod.funcType(ci.type_idx) orelse return error.InvalidTypeIndex;
+
+        if (ci.table_idx >= frame.inst.tables.len) return error.InvalidTableIndex;
+        const table = self.store.table(frame.inst.tables[ci.table_idx]);
+        const elements = switch (table.elements) {
+            .funcs => |es| es,
+            .externs, .values => return error.IndirectCallTypeMismatch,
+        };
+
+        // 要素インデックスを pop（引数の上に積まれている）。
+        const idx: u64 = self.popAddr(table.type.limits.addr_type);
+        if (idx >= elements.len) return error.UndefinedElement;
+        const callee = elements[@intCast(idx)] orelse return error.UndefinedElement;
+
+        if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
+
+        const n = expected.params.len;
+        const call_args = try self.popArgs(a, n);
+        if (tail) return self.tailCall(a, callee, call_args);
+        try self.enterFunction(a, callee, call_args);
+        return false;
+    }
+
+    /// call_ref / return_call_ref 共通。
+    fn doCallRef(self: *Interpreter, a: std.mem.Allocator, type_idx: u32, tail: bool) Error!bool {
+        const frame = &self.frames.items[self.frames.items.len - 1];
+        const mod = self.modules[frame.module_idx];
+        const expected = mod.funcType(type_idx) orelse return error.InvalidTypeIndex;
+        const callee = try self.popFuncRef();
+        if (!try self.calleeSubtypeOf(callee, mod, expected)) return error.IndirectCallTypeMismatch;
+        const call_args = try self.popArgs(a, expected.params.len);
+        if (tail) return self.tailCall(a, callee, call_args);
+        try self.enterFunction(a, callee, call_args);
+        return false;
     }
 
     fn pushFrame(self: *Interpreter, code: []const Instruction, locals: []Value, inst: *const Instance, module_idx: u32, result_arity: usize) Error!void {
