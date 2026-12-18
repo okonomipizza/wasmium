@@ -815,83 +815,83 @@ pub const Interpreter = struct {
                 .i32_eqz => try self.push(.{ .i32 = @intFromBool(self.popI32() == 0) }),
                 .i32_eq => try self.push(.{ .i32 = @intFromBool(self.popI32() == self.popI32()) }),
                 .i32_ne => try self.push(.{ .i32 = @intFromBool(self.popI32() != self.popI32()) }),
-                .i32_lt_s => try self.binI32Cmp(.lt),
-                .i32_lt_u => try self.binI32CmpU(.lt),
-                .i32_gt_s => try self.binI32Cmp(.gt),
-                .i32_gt_u => try self.binI32CmpU(.gt),
-                .i32_le_s => try self.binI32Cmp(.lte),
-                .i32_le_u => try self.binI32CmpU(.lte),
-                .i32_ge_s => try self.binI32Cmp(.gte),
-                .i32_ge_u => try self.binI32CmpU(.gte),
+                .i32_lt_s => try self.binIntCmp(i32, .signed, .lt),
+                .i32_lt_u => try self.binIntCmp(i32, .unsigned, .lt),
+                .i32_gt_s => try self.binIntCmp(i32, .signed, .gt),
+                .i32_gt_u => try self.binIntCmp(i32, .unsigned, .gt),
+                .i32_le_s => try self.binIntCmp(i32, .signed, .lte),
+                .i32_le_u => try self.binIntCmp(i32, .unsigned, .lte),
+                .i32_ge_s => try self.binIntCmp(i32, .signed, .gte),
+                .i32_ge_u => try self.binIntCmp(i32, .unsigned, .gte),
 
                 // i64 comparison
                 .i64_eqz => try self.push(.{ .i32 = @intFromBool(self.popI64() == 0) }),
                 .i64_eq => try self.push(.{ .i32 = @intFromBool(self.popI64() == self.popI64()) }),
                 .i64_ne => try self.push(.{ .i32 = @intFromBool(self.popI64() != self.popI64()) }),
-                .i64_lt_s => try self.binI64Cmp(.lt),
-                .i64_lt_u => try self.binI64CmpU(.lt),
-                .i64_gt_s => try self.binI64Cmp(.gt),
-                .i64_gt_u => try self.binI64CmpU(.gt),
-                .i64_le_s => try self.binI64Cmp(.lte),
-                .i64_le_u => try self.binI64CmpU(.lte),
-                .i64_ge_s => try self.binI64Cmp(.gte),
-                .i64_ge_u => try self.binI64CmpU(.gte),
+                .i64_lt_s => try self.binIntCmp(i64, .signed, .lt),
+                .i64_lt_u => try self.binIntCmp(i64, .unsigned, .lt),
+                .i64_gt_s => try self.binIntCmp(i64, .signed, .gt),
+                .i64_gt_u => try self.binIntCmp(i64, .unsigned, .gt),
+                .i64_le_s => try self.binIntCmp(i64, .signed, .lte),
+                .i64_le_u => try self.binIntCmp(i64, .unsigned, .lte),
+                .i64_ge_s => try self.binIntCmp(i64, .signed, .gte),
+                .i64_ge_u => try self.binIntCmp(i64, .unsigned, .gte),
 
                 // f32 comparison
                 .f32_eq => try self.push(.{ .i32 = @intFromBool(self.popF32() == self.popF32()) }),
                 .f32_ne => try self.push(.{ .i32 = @intFromBool(self.popF32() != self.popF32()) }),
-                .f32_lt => try self.binF32Cmp(.lt),
-                .f32_gt => try self.binF32Cmp(.gt),
-                .f32_le => try self.binF32Cmp(.lte),
-                .f32_ge => try self.binF32Cmp(.gte),
+                .f32_lt => try self.binFloatCmp(f32, .lt),
+                .f32_gt => try self.binFloatCmp(f32, .gt),
+                .f32_le => try self.binFloatCmp(f32, .lte),
+                .f32_ge => try self.binFloatCmp(f32, .gte),
 
                 // f64 comparison
                 .f64_eq => try self.push(.{ .i32 = @intFromBool(self.popF64() == self.popF64()) }),
                 .f64_ne => try self.push(.{ .i32 = @intFromBool(self.popF64() != self.popF64()) }),
-                .f64_lt => try self.binF64Cmp(.lt),
-                .f64_gt => try self.binF64Cmp(.gt),
-                .f64_le => try self.binF64Cmp(.lte),
-                .f64_ge => try self.binF64Cmp(.gte),
+                .f64_lt => try self.binFloatCmp(f64, .lt),
+                .f64_gt => try self.binFloatCmp(f64, .gt),
+                .f64_le => try self.binFloatCmp(f64, .lte),
+                .f64_ge => try self.binFloatCmp(f64, .gte),
 
                 // i32 arithmetic
                 .i32_clz => try self.push(.{ .i32 = @intCast(@clz(self.popI32())) }),
                 .i32_ctz => try self.push(.{ .i32 = @intCast(@ctz(self.popI32())) }),
                 .i32_popcnt => try self.push(.{ .i32 = @popCount(self.popI32()) }),
-                .i32_add => try self.binI32(.{ .add = true }),
-                .i32_sub => try self.binI32(.{ .sub = true }),
-                .i32_mul => try self.binI32(.{ .mul = true }),
-                .i32_div_s => try self.divI32(true),
-                .i32_div_u => try self.divI32(false),
-                .i32_rem_s => try self.remI32(true),
-                .i32_rem_u => try self.remI32(false),
-                .i32_and => try self.binI32(.{ .and_ = true }),
-                .i32_or => try self.binI32(.{ .or_ = true }),
-                .i32_xor => try self.binI32(.{ .xor = true }),
-                .i32_shl => try self.shiftI32(.shl),
-                .i32_shr_s => try self.shiftI32(.shr_s),
-                .i32_shr_u => try self.shiftI32(.shr_u),
-                .i32_rotl => try self.rotI32(.rotl),
-                .i32_rotr => try self.rotI32(.rotr),
+                .i32_add => try self.binInt(i32, .{ .add = true }),
+                .i32_sub => try self.binInt(i32, .{ .sub = true }),
+                .i32_mul => try self.binInt(i32, .{ .mul = true }),
+                .i32_div_s => try self.divInt(i32, true),
+                .i32_div_u => try self.divInt(i32, false),
+                .i32_rem_s => try self.remInt(i32, true),
+                .i32_rem_u => try self.remInt(i32, false),
+                .i32_and => try self.binInt(i32, .{ .and_ = true }),
+                .i32_or => try self.binInt(i32, .{ .or_ = true }),
+                .i32_xor => try self.binInt(i32, .{ .xor = true }),
+                .i32_shl => try self.shiftInt(i32, .shl),
+                .i32_shr_s => try self.shiftInt(i32, .shr_s),
+                .i32_shr_u => try self.shiftInt(i32, .shr_u),
+                .i32_rotl => try self.rotInt(i32, .rotl),
+                .i32_rotr => try self.rotInt(i32, .rotr),
 
                 // i64 arithmetic
                 .i64_clz => try self.push(.{ .i64 = @intCast(@clz(self.popI64())) }),
                 .i64_ctz => try self.push(.{ .i64 = @intCast(@ctz(self.popI64())) }),
                 .i64_popcnt => try self.push(.{ .i64 = @popCount(self.popI64()) }),
-                .i64_add => try self.binI64(.{ .add = true }),
-                .i64_sub => try self.binI64(.{ .sub = true }),
-                .i64_mul => try self.binI64(.{ .mul = true }),
-                .i64_div_s => try self.divI64(true),
-                .i64_div_u => try self.divI64(false),
-                .i64_rem_s => try self.remI64(true),
-                .i64_rem_u => try self.remI64(false),
-                .i64_and => try self.binI64(.{ .and_ = true }),
-                .i64_or => try self.binI64(.{ .or_ = true }),
-                .i64_xor => try self.binI64(.{ .xor = true }),
-                .i64_shl => try self.shiftI64(.shl),
-                .i64_shr_s => try self.shiftI64(.shr_s),
-                .i64_shr_u => try self.shiftI64(.shr_u),
-                .i64_rotl => try self.rotI64(.rotl),
-                .i64_rotr => try self.rotI64(.rotr),
+                .i64_add => try self.binInt(i64, .{ .add = true }),
+                .i64_sub => try self.binInt(i64, .{ .sub = true }),
+                .i64_mul => try self.binInt(i64, .{ .mul = true }),
+                .i64_div_s => try self.divInt(i64, true),
+                .i64_div_u => try self.divInt(i64, false),
+                .i64_rem_s => try self.remInt(i64, true),
+                .i64_rem_u => try self.remInt(i64, false),
+                .i64_and => try self.binInt(i64, .{ .and_ = true }),
+                .i64_or => try self.binInt(i64, .{ .or_ = true }),
+                .i64_xor => try self.binInt(i64, .{ .xor = true }),
+                .i64_shl => try self.shiftInt(i64, .shl),
+                .i64_shr_s => try self.shiftInt(i64, .shr_s),
+                .i64_shr_u => try self.shiftInt(i64, .shr_u),
+                .i64_rotl => try self.rotInt(i64, .rotl),
+                .i64_rotr => try self.rotInt(i64, .rotr),
 
                 // f32 arithmetic
                 .f32_abs => try self.push(.{ .f32 = @abs(self.popF32()) }),
@@ -901,13 +901,13 @@ pub const Interpreter = struct {
                 .f32_trunc => try self.push(.{ .f32 = @trunc(self.popF32()) }),
                 .f32_nearest => try self.push(.{ .f32 = roundEven(f32, self.popF32()) }),
                 .f32_sqrt => try self.push(.{ .f32 = @sqrt(self.popF32()) }),
-                .f32_add => try self.binF32(.add),
-                .f32_sub => try self.binF32(.sub),
-                .f32_mul => try self.binF32(.mul),
-                .f32_div => try self.binF32(.div),
-                .f32_min => try self.binF32MinMax(.min),
-                .f32_max => try self.binF32MinMax(.max),
-                .f32_copysign => try self.binF32(.copysign),
+                .f32_add => try self.binFloat(f32, .add),
+                .f32_sub => try self.binFloat(f32, .sub),
+                .f32_mul => try self.binFloat(f32, .mul),
+                .f32_div => try self.binFloat(f32, .div),
+                .f32_min => try self.binFloatMinMax(f32, .min),
+                .f32_max => try self.binFloatMinMax(f32, .max),
+                .f32_copysign => try self.binFloat(f32, .copysign),
 
                 // f64 arithmetic
                 .f64_abs => try self.push(.{ .f64 = @abs(self.popF64()) }),
@@ -917,13 +917,13 @@ pub const Interpreter = struct {
                 .f64_trunc => try self.push(.{ .f64 = @trunc(self.popF64()) }),
                 .f64_nearest => try self.push(.{ .f64 = roundEven(f64, self.popF64()) }),
                 .f64_sqrt => try self.push(.{ .f64 = @sqrt(self.popF64()) }),
-                .f64_add => try self.binF64(.add),
-                .f64_sub => try self.binF64(.sub),
-                .f64_mul => try self.binF64(.mul),
-                .f64_div => try self.binF64(.div),
-                .f64_min => try self.binF64MinMax(.min),
-                .f64_max => try self.binF64MinMax(.max),
-                .f64_copysign => try self.binF64(.copysign),
+                .f64_add => try self.binFloat(f64, .add),
+                .f64_sub => try self.binFloat(f64, .sub),
+                .f64_mul => try self.binFloat(f64, .mul),
+                .f64_div => try self.binFloat(f64, .div),
+                .f64_min => try self.binFloatMinMax(f64, .min),
+                .f64_max => try self.binFloatMinMax(f64, .max),
+                .f64_copysign => try self.binFloat(f64, .copysign),
 
                 // conversions
                 .i32_wrap_i64 => try self.push(.{ .i32 = @truncate(self.popI64()) }),
@@ -2768,64 +2768,49 @@ pub const Interpreter = struct {
 
     const Cmp = enum { lt, gt, lte, gte };
 
-    fn binI32Cmp(self: *Interpreter, op: Cmp) Error!void {
-        const b = self.popI32();
-        const a = self.popI32();
-        const r = switch (op) {
+    inline fn popIntT(self: *Interpreter, comptime T: type) T {
+        if (T == i32) return self.popI32();
+        return self.popI64();
+    }
+    inline fn popFloatT(self: *Interpreter, comptime T: type) T {
+        if (T == f32) return self.popF32();
+        return self.popF64();
+    }
+    inline fn pushIntT(self: *Interpreter, comptime T: type, r: T) Error!void {
+        if (T == i32) {
+            try self.push(.{ .i32 = r });
+        } else {
+            try self.push(.{ .i64 = r });
+        }
+    }
+    inline fn pushFloatT(self: *Interpreter, comptime T: type, r: T) Error!void {
+        if (T == f32) {
+            try self.push(.{ .f32 = r });
+        } else {
+            try self.push(.{ .f64 = r });
+        }
+    }
+
+    fn binIntCmp(self: *Interpreter, comptime T: type, comptime sign: enum { signed, unsigned }, op: Cmp) Error!void {
+        const b = self.popIntT(T);
+        const a = self.popIntT(T);
+        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const r = if (sign == .signed) switch (op) {
             .lt => a < b,
             .gt => a > b,
             .lte => a <= b,
             .gte => a >= b,
+        } else switch (op) {
+            .lt => @as(U, @bitCast(a)) < @as(U, @bitCast(b)),
+            .gt => @as(U, @bitCast(a)) > @as(U, @bitCast(b)),
+            .lte => @as(U, @bitCast(a)) <= @as(U, @bitCast(b)),
+            .gte => @as(U, @bitCast(a)) >= @as(U, @bitCast(b)),
         };
         try self.push(.{ .i32 = @intFromBool(r) });
     }
-    fn binI32CmpU(self: *Interpreter, op: Cmp) Error!void {
-        const b = self.popI32();
-        const a = self.popI32();
-        const r = switch (op) {
-            .lt => @as(u32, @bitCast(a)) < @as(u32, @bitCast(b)),
-            .gt => @as(u32, @bitCast(a)) > @as(u32, @bitCast(b)),
-            .lte => @as(u32, @bitCast(a)) <= @as(u32, @bitCast(b)),
-            .gte => @as(u32, @bitCast(a)) >= @as(u32, @bitCast(b)),
-        };
-        try self.push(.{ .i32 = @intFromBool(r) });
-    }
-    fn binI64Cmp(self: *Interpreter, op: Cmp) Error!void {
-        const b = self.popI64();
-        const a = self.popI64();
-        const r = switch (op) {
-            .lt => a < b,
-            .gt => a > b,
-            .lte => a <= b,
-            .gte => a >= b,
-        };
-        try self.push(.{ .i32 = @intFromBool(r) });
-    }
-    fn binI64CmpU(self: *Interpreter, op: Cmp) Error!void {
-        const b = self.popI64();
-        const a = self.popI64();
-        const r = switch (op) {
-            .lt => @as(u64, @bitCast(a)) < @as(u64, @bitCast(b)),
-            .gt => @as(u64, @bitCast(a)) > @as(u64, @bitCast(b)),
-            .lte => @as(u64, @bitCast(a)) <= @as(u64, @bitCast(b)),
-            .gte => @as(u64, @bitCast(a)) >= @as(u64, @bitCast(b)),
-        };
-        try self.push(.{ .i32 = @intFromBool(r) });
-    }
-    fn binF32Cmp(self: *Interpreter, op: Cmp) Error!void {
-        const b = self.popF32();
-        const a = self.popF32();
-        const r = switch (op) {
-            .lt => a < b,
-            .gt => a > b,
-            .lte => a <= b,
-            .gte => a >= b,
-        };
-        try self.push(.{ .i32 = @intFromBool(r) });
-    }
-    fn binF64Cmp(self: *Interpreter, op: Cmp) Error!void {
-        const b = self.popF64();
-        const a = self.popF64();
+    fn binFloatCmp(self: *Interpreter, comptime T: type, op: Cmp) Error!void {
+        const b = self.popFloatT(T);
+        const a = self.popFloatT(T);
         const r = switch (op) {
             .lt => a < b,
             .gt => a > b,
@@ -2835,120 +2820,74 @@ pub const Interpreter = struct {
         try self.push(.{ .i32 = @intFromBool(r) });
     }
 
-    const I32Op = struct { add: bool = false, sub: bool = false, mul: bool = false, and_: bool = false, or_: bool = false, xor: bool = false };
-    fn binI32(self: *Interpreter, op: I32Op) Error!void {
-        const b = self.popI32();
-        const a = self.popI32();
+    const IntOp = struct { add: bool = false, sub: bool = false, mul: bool = false, and_: bool = false, or_: bool = false, xor: bool = false };
+    fn binInt(self: *Interpreter, comptime T: type, op: IntOp) Error!void {
+        const b = self.popIntT(T);
+        const a = self.popIntT(T);
         const r = if (op.add) a +% b else if (op.sub) a -% b else if (op.mul) a *% b else if (op.and_) a & b else if (op.or_) a | b else a ^ b;
-        try self.push(.{ .i32 = r });
-    }
-    const I64Op = struct { add: bool = false, sub: bool = false, mul: bool = false, and_: bool = false, or_: bool = false, xor: bool = false };
-    fn binI64(self: *Interpreter, op: I64Op) Error!void {
-        const b = self.popI64();
-        const a = self.popI64();
-        const r = if (op.add) a +% b else if (op.sub) a -% b else if (op.mul) a *% b else if (op.and_) a & b else if (op.or_) a | b else a ^ b;
-        try self.push(.{ .i64 = r });
+        try self.pushIntT(T, r);
     }
 
-    fn divI32(self: *Interpreter, signed: bool) Error!void {
-        const b = self.popI32();
-        const a = self.popI32();
+    fn divInt(self: *Interpreter, comptime T: type, signed: bool) Error!void {
+        const b = self.popIntT(T);
+        const a = self.popIntT(T);
+        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
         if (signed) {
             if (b == 0) return error.IntegerDivideByZero;
-            if (a == std.math.minInt(i32) and b == -1) return error.IntegerOverflow;
-            try self.push(.{ .i32 = @divTrunc(a, b) });
+            if (a == std.math.minInt(T) and b == -1) return error.IntegerOverflow;
+            try self.pushIntT(T, @divTrunc(a, b));
         } else {
             if (b == 0) return error.IntegerDivideByZero;
-            const r = @divTrunc(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
-            try self.push(.{ .i32 = @bitCast(r) });
+            const r = @divTrunc(@as(U, @bitCast(a)), @as(U, @bitCast(b)));
+            try self.pushIntT(T, @bitCast(r));
         }
     }
-    fn divI64(self: *Interpreter, signed: bool) Error!void {
-        const b = self.popI64();
-        const a = self.popI64();
-        if (signed) {
-            if (b == 0) return error.IntegerDivideByZero;
-            if (a == std.math.minInt(i64) and b == -1) return error.IntegerOverflow;
-            try self.push(.{ .i64 = @divTrunc(a, b) });
-        } else {
-            if (b == 0) return error.IntegerDivideByZero;
-            const r = @divTrunc(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
-            try self.push(.{ .i64 = @bitCast(r) });
-        }
-    }
-    fn remI32(self: *Interpreter, signed: bool) Error!void {
-        const b = self.popI32();
-        const a = self.popI32();
+    fn remInt(self: *Interpreter, comptime T: type, signed: bool) Error!void {
+        const b = self.popIntT(T);
+        const a = self.popIntT(T);
         if (b == 0) return error.IntegerDivideByZero;
+        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
         if (signed) {
-            try self.push(.{ .i32 = @rem(a, b) });
+            try self.pushIntT(T, @rem(a, b));
         } else {
-            const r = @rem(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
-            try self.push(.{ .i32 = @bitCast(r) });
-        }
-    }
-    fn remI64(self: *Interpreter, signed: bool) Error!void {
-        const b = self.popI64();
-        const a = self.popI64();
-        if (b == 0) return error.IntegerDivideByZero;
-        if (signed) {
-            try self.push(.{ .i64 = @rem(a, b) });
-        } else {
-            const r = @rem(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
-            try self.push(.{ .i64 = @bitCast(r) });
+            const r = @rem(@as(U, @bitCast(a)), @as(U, @bitCast(b)));
+            try self.pushIntT(T, @bitCast(r));
         }
     }
 
     const Shift = enum { shl, shr_s, shr_u };
-    fn shiftI32(self: *Interpreter, op: Shift) Error!void {
-        const b = self.popI32();
-        const a = self.popI32();
-        const s: u5 = @truncate(@as(u32, @bitCast(b)));
+    fn shiftInt(self: *Interpreter, comptime T: type, op: Shift) Error!void {
+        const b = self.popIntT(T);
+        const a = self.popIntT(T);
+        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const S = std.math.Log2Int(T);
+        const s: S = @truncate(@as(U, @bitCast(b)));
         const r = switch (op) {
             .shl => a << s,
             .shr_s => a >> s,
-            .shr_u => @as(i32, @bitCast(@as(u32, @bitCast(a)) >> s)),
+            .shr_u => @as(T, @bitCast(@as(U, @bitCast(a)) >> s)),
         };
-        try self.push(.{ .i32 = r });
-    }
-    fn shiftI64(self: *Interpreter, op: Shift) Error!void {
-        const b = self.popI64();
-        const a = self.popI64();
-        const s: u6 = @truncate(@as(u64, @bitCast(b)));
-        const r = switch (op) {
-            .shl => a << s,
-            .shr_s => a >> s,
-            .shr_u => @as(i64, @bitCast(@as(u64, @bitCast(a)) >> s)),
-        };
-        try self.push(.{ .i64 = r });
+        try self.pushIntT(T, r);
     }
 
     const Rot = enum { rotl, rotr };
-    fn rotI32(self: *Interpreter, op: Rot) Error!void {
-        const b = self.popI32();
-        const a = self.popI32();
-        const s: u5 = @truncate(@as(u32, @bitCast(b)));
+    fn rotInt(self: *Interpreter, comptime T: type, op: Rot) Error!void {
+        const b = self.popIntT(T);
+        const a = self.popIntT(T);
+        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const S = std.math.Log2Int(T);
+        const s: S = @truncate(@as(U, @bitCast(b)));
         const r = switch (op) {
-            .rotl => std.math.rotl(u32, @bitCast(a), s),
-            .rotr => std.math.rotr(u32, @bitCast(a), s),
+            .rotl => std.math.rotl(U, @bitCast(a), s),
+            .rotr => std.math.rotr(U, @bitCast(a), s),
         };
-        try self.push(.{ .i32 = @bitCast(r) });
-    }
-    fn rotI64(self: *Interpreter, op: Rot) Error!void {
-        const b = self.popI64();
-        const a = self.popI64();
-        const s: u6 = @truncate(@as(u64, @bitCast(b)));
-        const r = switch (op) {
-            .rotl => std.math.rotl(u64, @bitCast(a), s),
-            .rotr => std.math.rotr(u64, @bitCast(a), s),
-        };
-        try self.push(.{ .i64 = @bitCast(r) });
+        try self.pushIntT(T, @bitCast(r));
     }
 
     const FOp = enum { add, sub, mul, div, copysign };
-    fn binF32(self: *Interpreter, op: FOp) Error!void {
-        const b = self.popF32();
-        const a = self.popF32();
+    fn binFloat(self: *Interpreter, comptime T: type, op: FOp) Error!void {
+        const b = self.popFloatT(T);
+        const a = self.popFloatT(T);
         const r = switch (op) {
             .add => a + b,
             .sub => a - b,
@@ -2956,30 +2895,13 @@ pub const Interpreter = struct {
             .div => a / b,
             .copysign => std.math.copysign(a, b),
         };
-        try self.push(.{ .f32 = r });
-    }
-    fn binF64(self: *Interpreter, op: FOp) Error!void {
-        const b = self.popF64();
-        const a = self.popF64();
-        const r = switch (op) {
-            .add => a + b,
-            .sub => a - b,
-            .mul => a * b,
-            .div => a / b,
-            .copysign => std.math.copysign(a, b),
-        };
-        try self.push(.{ .f64 = r });
+        try self.pushFloatT(T, r);
     }
 
-    fn binF32MinMax(self: *Interpreter, comptime which: enum { min, max }) Error!void {
-        const b = self.popF32();
-        const a = self.popF32();
-        try self.push(.{ .f32 = if (which == .min) fmin(f32, a, b) else fmax(f32, a, b) });
-    }
-    fn binF64MinMax(self: *Interpreter, comptime which: enum { min, max }) Error!void {
-        const b = self.popF64();
-        const a = self.popF64();
-        try self.push(.{ .f64 = if (which == .min) fmin(f64, a, b) else fmax(f64, a, b) });
+    fn binFloatMinMax(self: *Interpreter, comptime T: type, comptime which: enum { min, max }) Error!void {
+        const b = self.popFloatT(T);
+        const a = self.popFloatT(T);
+        try self.pushFloatT(T, if (which == .min) fmin(T, a, b) else fmax(T, a, b));
     }
 };
 
@@ -3519,6 +3441,21 @@ test "divide by zero traps" {
     var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &.{ 0x41, 0x01, 0x41, 0x00, 0x6D, 0x0B });
     defer fx.deinit();
     try testing.expectError(error.IntegerDivideByZero, fx.interp.invoke(0, &.{}));
+}
+
+test "signed division minInt / -1 overflows" {
+    // i32.const -2147483648 ; i32.const -1 ; i32.div_s
+    {
+        var fx = try makeFixture(&.{}, &.{.i32}, &.{}, &.{ 0x41, 0x80, 0x80, 0x80, 0x80, 0x78, 0x41, 0x7F, 0x6D, 0x0B });
+        defer fx.deinit();
+        try testing.expectError(error.IntegerOverflow, fx.interp.invoke(0, &.{}));
+    }
+    // i64.const -9223372036854775808 ; i64.const -1 ; i64.div_s
+    {
+        var fx = try makeFixture(&.{}, &.{.i64}, &.{}, &.{ 0x42, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7F, 0x42, 0x7F, 0x7F, 0x0B });
+        defer fx.deinit();
+        try testing.expectError(error.IntegerOverflow, fx.interp.invoke(0, &.{}));
+    }
 }
 
 // trunc_sat の end-to-end テスト用: f64/f32 定数 + 0xFC subopcode + end をリトルエンディアンで組む。
