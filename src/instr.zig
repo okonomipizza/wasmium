@@ -211,6 +211,13 @@ pub const SimdFamily = enum {
     avgr_u,
     q15mulr_sat_s,
     dot_i16x8_s,
+    // relaxed SIMD（決定的プロファイル）。
+    // dot_i7x16_s / dot_i7x16_add_s: i8×i8（両符号付き）のペア和を i16 に wrapping。
+    // relaxed_madd / relaxed_nmadd: 決定的プロファイルでは unfused（a*b+c、二重丸め）。
+    dot_i7x16_s,
+    dot_i7x16_add_s,
+    relaxed_madd,
+    relaxed_nmadd,
     // 拡張（widening）演算。ソースは result lane の半分幅・倍レーン。
     extadd_pairwise_s,
     extadd_pairwise_u,
@@ -540,13 +547,40 @@ pub const simd_table = [_]SimdDef{
     .{ .op = 0xFD, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .trunc_sat_u }, // i32x4.trunc_sat_f64x2_u_zero
     .{ .op = 0xFE, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .convert_s }, // f64x2.convert_low_i32x4_s
     .{ .op = 0xFF, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .convert_u }, // f64x2.convert_low_i32x4_u
+
+    // ---- relaxed SIMD（決定的プロファイル）0x100–0x113 ----
+    // 決定的デフォルトは非 relaxed 版と同値（swizzle/trunc/laneselect/min-max/q15mulr）。
+    .{ .op = 0x100, .imm = .none, .shape = .swizzle, .lane = .i8x16 }, // i8x16.relaxed_swizzle
+    .{ .op = 0x101, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .trunc_sat_s }, // i32x4.relaxed_trunc_f32x4_s
+    .{ .op = 0x102, .imm = .none, .shape = .unary, .lane = .f32x4, .family = .trunc_sat_u }, // i32x4.relaxed_trunc_f32x4_u
+    .{ .op = 0x103, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .trunc_sat_s }, // i32x4.relaxed_trunc_f64x2_s_zero
+    .{ .op = 0x104, .imm = .none, .shape = .unary, .lane = .f64x2, .family = .trunc_sat_u }, // i32x4.relaxed_trunc_f64x2_u_zero
+    .{ .op = 0x105, .imm = .none, .shape = .ternary, .lane = .f32x4, .family = .relaxed_madd }, // f32x4.relaxed_madd
+    .{ .op = 0x106, .imm = .none, .shape = .ternary, .lane = .f32x4, .family = .relaxed_nmadd }, // f32x4.relaxed_nmadd
+    .{ .op = 0x107, .imm = .none, .shape = .ternary, .lane = .f64x2, .family = .relaxed_madd }, // f64x2.relaxed_madd
+    .{ .op = 0x108, .imm = .none, .shape = .ternary, .lane = .f64x2, .family = .relaxed_nmadd }, // f64x2.relaxed_nmadd
+    .{ .op = 0x109, .imm = .none, .shape = .ternary, .lane = .i8x16, .family = .bitselect }, // i8x16.relaxed_laneselect
+    .{ .op = 0x10A, .imm = .none, .shape = .ternary, .lane = .i16x8, .family = .bitselect }, // i16x8.relaxed_laneselect
+    .{ .op = 0x10B, .imm = .none, .shape = .ternary, .lane = .i32x4, .family = .bitselect }, // i32x4.relaxed_laneselect
+    .{ .op = 0x10C, .imm = .none, .shape = .ternary, .lane = .i64x2, .family = .bitselect }, // i64x2.relaxed_laneselect
+    .{ .op = 0x10D, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .min }, // f32x4.relaxed_min
+    .{ .op = 0x10E, .imm = .none, .shape = .binary, .lane = .f32x4, .family = .max }, // f32x4.relaxed_max
+    .{ .op = 0x10F, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .min }, // f64x2.relaxed_min
+    .{ .op = 0x110, .imm = .none, .shape = .binary, .lane = .f64x2, .family = .max }, // f64x2.relaxed_max
+    .{ .op = 0x111, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .q15mulr_sat_s }, // i16x8.relaxed_q15mulr_s
+    .{ .op = 0x112, .imm = .none, .shape = .binary, .lane = .i16x8, .family = .dot_i7x16_s }, // i16x8.relaxed_dot_i8x16_i7x16_s
+    .{ .op = 0x113, .imm = .none, .shape = .ternary, .lane = .i32x4, .family = .dot_i7x16_add_s }, // i32x4.relaxed_dot_i8x16_i7x16_add_s
 };
 
-/// サブオペコードから表エントリを引く（comptime で [256]?usize の索引表を展開）。
-/// 未定義サブオペコードは null。
+/// サブオペコードから表エントリを引く（comptime で最大サブオペコード+1 サイズの
+/// 索引表を展開）。0x100 以降（relaxed SIMD）も引ける。未定義サブオペコードは null。
 pub fn simdDef(op: u32) ?*const SimdDef {
     const lookup = comptime blk: {
-        var idx: [256]?usize = [_]?usize{null} ** 256;
+        var max_op: usize = 0;
+        for (simd_table) |d| {
+            if (d.op > max_op) max_op = d.op;
+        }
+        var idx: [max_op + 1]?usize = [_]?usize{null} ** (max_op + 1);
         for (simd_table, 0..) |d, i| {
             if (idx[d.op] != null) @compileError("duplicate SIMD subopcode in simd_table");
             idx[d.op] = i;
@@ -1565,6 +1599,32 @@ test "decode i8x16.shuffle reads 16-byte mask" {
 test "decode rejects unimplemented 0xFD subopcode" {
     // 0xFD 0x9A は未割り当て（reserved）の SIMD サブオペコード。UnsupportedOpcode。
     const code = [_]u8{ 0xFD, 0x9A, 0x0B };
+    try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
+}
+
+test "decode relaxed SIMD subopcode 0x100+ (ULEB128 2-byte)" {
+    // 0x100 = ULEB128 0x80 0x02 → i8x16.relaxed_swizzle（256 制限撤去の検証）。
+    const code = [_]u8{ 0xFD, 0x80, 0x02, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const s = d.instructions[0].simd;
+    try testing.expectEqual(@as(u32, 0x100), s.op);
+    try testing.expect(s.imm == .none);
+}
+
+test "decode relaxed SIMD subopcode 0x113 (ULEB128 2-byte)" {
+    // 0x113 = ULEB128 0x93 0x02 → i32x4.relaxed_dot_i8x16_i7x16_add_s（relaxed 最大値）。
+    const code = [_]u8{ 0xFD, 0x93, 0x02, 0x0B };
+    var d = try decodeWith(&code);
+    defer d.deinit();
+    const s = d.instructions[0].simd;
+    try testing.expectEqual(@as(u32, 0x113), s.op);
+    try testing.expect(s.imm == .none);
+}
+
+test "decode rejects 0xFD subopcode beyond simd_table" {
+    // 0x114 は relaxed 予約域外の未定義サブオペコード。UnsupportedOpcode。
+    const code = [_]u8{ 0xFD, 0x94, 0x02, 0x0B };
     try testing.expectError(error.UnsupportedOpcode, decodeWith(&code));
 }
 

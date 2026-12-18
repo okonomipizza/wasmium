@@ -2306,6 +2306,11 @@ pub const Interpreter = struct {
                 const a = self.popV128();
                 return self.push(.{ .v128 = dotI16x8S(a, b) });
             },
+            .dot_i7x16_s => {
+                const b = self.popV128();
+                const a = self.popV128();
+                return self.push(.{ .v128 = dotI7x16S(a, b) });
+            },
             .extmul_low_s, .extmul_high_s, .extmul_low_u, .extmul_high_u => return self.simdExtmul(lane, family),
             .narrow_s, .narrow_u => return self.simdNarrow(lane, family == .narrow_s),
             else => {},
@@ -2341,12 +2346,23 @@ pub const Interpreter = struct {
     }
 
     fn simdTernary(self: *Interpreter, comptime lane: instr.SimdLane, comptime family: instr.SimdFamily) Error!void {
+        switch (family) {
+            .dot_i7x16_add_s => {
+                const c = self.popV128();
+                const b = self.popV128();
+                const a = self.popV128();
+                return self.push(.{ .v128 = dotI7x16AddS(a, b, c) });
+            },
+            else => {},
+        }
         const V = LaneVec(lane);
         const c: V = @bitCast(self.popV128());
         const v2: V = @bitCast(self.popV128());
         const v1: V = @bitCast(self.popV128());
         const r: V = switch (family) {
             .bitselect => (v1 & c) | (v2 & ~c),
+            .relaxed_madd => v1 * v2 + c,
+            .relaxed_nmadd => -v1 * v2 + c,
             else => unreachable,
         };
         try self.push(.{ .v128 = @bitCast(r) });
@@ -2650,6 +2666,41 @@ pub const Interpreter = struct {
             const p0: i32 = @as(i32, av[2 * i]) * @as(i32, bv[2 * i]);
             const p1: i32 = @as(i32, av[2 * i + 1]) * @as(i32, bv[2 * i + 1]);
             out[i] = p0 +% p1;
+        }
+        return @bitCast(out);
+    }
+
+    /// relaxed_dot_i8x16_i7x16_s の決定的プロファイル（R_idot=0）:
+    /// 両オペランドを符号付き i8 とし、隣接ペアの積和を i16 に wrapping。
+    fn dotI7x16S(a: [16]u8, b: [16]u8) [16]u8 {
+        const av: [16]i8 = @bitCast(a);
+        const bv: [16]i8 = @bitCast(b);
+        var out: [8]i16 = undefined;
+        for (0..8) |i| {
+            const p0: i32 = @as(i32, av[2 * i]) * @as(i32, bv[2 * i]);
+            const p1: i32 = @as(i32, av[2 * i + 1]) * @as(i32, bv[2 * i + 1]);
+            out[i] = @truncate(p0 + p1);
+        }
+        return @bitCast(out);
+    }
+
+    /// relaxed_dot_i8x16_i7x16_add_s の決定的プロファイル:
+    /// 4 個の i8 ペア積和（i16 wrapping）を 2 組集計して i32 にし、累積ベクタ c を wrapping 加算。
+    fn dotI7x16AddS(a: [16]u8, b: [16]u8, c: [16]u8) [16]u8 {
+        const av: [16]i8 = @bitCast(a);
+        const bv: [16]i8 = @bitCast(b);
+        const cv: [4]i32 = @bitCast(c);
+        var out: [4]i32 = undefined;
+        for (0..4) |j| {
+            var acc: i32 = 0;
+            for (0..2) |k| {
+                const lane = 4 * j + 2 * k;
+                const p0: i32 = @as(i32, av[lane]) * @as(i32, bv[lane]);
+                const p1: i32 = @as(i32, av[lane + 1]) * @as(i32, bv[lane + 1]);
+                const pair: i16 = @truncate(p0 + p1);
+                acc = acc +% @as(i32, pair);
+            }
+            out[j] = acc +% cv[j];
         }
         return @bitCast(out);
     }
@@ -6008,6 +6059,168 @@ test "i32x4.dot_i16x8_s computes dot products" {
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
     const expected = [_]u8{ 3, 0, 0, 0, 7, 0, 0, 0, 11, 0, 0, 0, 15, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i8x16.relaxed_swizzle zeroes out-of-range lanes" {
+    // 決定的デフォルトは i8x16.swizzle と同値（OOB → 0）。
+    const body = [_]u8{
+        0xFD, 0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, // a
+        0xFD, 0x0C, 0, 1, 200, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, // idxs
+        0xFD, 0x80, 0x02, // i8x16.relaxed_swizzle (0x100)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0, 1, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i32x4.relaxed_trunc_f32x4_s saturates and zeroes NaN" {
+    // 決定的デフォルトは i32x4.trunc_sat_f32x4_s と同値。1.5→1、NaN→0。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0xC0, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, // [1.5, NaN]
+        0xFD, 0x81, 0x02, // i32x4.relaxed_trunc_f32x4_s (0x101)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "f32x4.relaxed_madd computes a*b+c (unfused)" {
+    // 決定的デフォルトは unfused：1.5*2.0 + 1.0 = 4.0。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a = 1.5
+        0xFD, 0x0C, 0x00, 0x00, 0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b = 2.0
+        0xFD, 0x0C, 0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // c = 1.0
+        0xFD, 0x85, 0x02, // f32x4.relaxed_madd (0x105)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0x00, 0x00, 0x80, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "f32x4.relaxed_nmadd computes -(a*b)+c" {
+    // 決定的デフォルト：-(1.5*2.0) + 1.0 = -2.0。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a = 1.5
+        0xFD, 0x0C, 0x00, 0x00, 0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b = 2.0
+        0xFD, 0x0C, 0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // c = 1.0
+        0xFD, 0x86, 0x02, // f32x4.relaxed_nmadd (0x106)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0x00, 0x00, 0x00, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i8x16.relaxed_laneselect blends bits like bitselect" {
+    // 決定的デフォルトは bitselect（(v1 & c) | (v2 & ~c)）。
+    const body = [_]u8{
+        0xFD, 0x0C, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v1
+        0xFD, 0x0C, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v2
+        0xFD, 0x0C, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // c
+        0xFD, 0x89, 0x02, // i8x16.relaxed_laneselect (0x109)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 0x0F), r[0].v128[0]);
+}
+
+test "f32x4.relaxed_min returns canonical NaN" {
+    // 決定的デフォルトは f32x4.min と同値（NaN 伝播、canonical NaN 0x7FC00000）。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x00, 0xC0, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // a = NaN
+        0xFD, 0x0C, 0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // b = 1.0
+        0xFD, 0x8D, 0x02, // f32x4.relaxed_min (0x10D)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    try testing.expectEqual(@as(u8, 0x7F), r[0].v128[3]);
+    try testing.expectEqual(@as(u8, 0xC0), r[0].v128[2]);
+}
+
+test "i16x8.relaxed_q15mulr_s saturates" {
+    // 決定的デフォルトは i16x8.q15mulr_sat_s と同値。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x0C, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x91, 0x02, // i16x8.relaxed_q15mulr_s (0x111)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0xFF, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i16x8.relaxed_dot_i8x16_i7x16_s treats second operand signed" {
+    // 決定的デフォルト：両オペランド符号付き。b=-1 なら 1*(-1)+2*(-1)=-3 など。
+    const body = [_]u8{
+        0xFD, 0x0C, 1,    2,    3,    4,    5,    6,    7,    8,    9,    10,   11,   12,   13,   14,   15,   16,
+        0xFD, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFD, 0x92, 0x02, // i16x8.relaxed_dot_i8x16_i7x16_s (0x112)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0xFD, 0xFF, 0xF9, 0xFF, 0xF5, 0xFF, 0xF1, 0xFF, 0xED, 0xFF, 0xE9, 0xFF, 0xE5, 0xFF, 0xE1, 0xFF };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i16x8.relaxed_dot_i8x16_i7x16_s wraps pair sum to i16" {
+    // (-128)*(-128)+(-128)*(-128) = 32768 → i16 wrap → -32768 (0x8000)。
+    const body = [_]u8{
+        0xFD, 0x0C, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x0C, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFD, 0x92, 0x02, // i16x8.relaxed_dot_i8x16_i7x16_s (0x112)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
+}
+
+test "i32x4.relaxed_dot_i8x16_i7x16_add_s accumulates" {
+    // a = 1..16, b = 1×16, c = [1,1,1,1] → [11,27,43,59]。
+    const body = [_]u8{
+        0xFD, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0xFD, 0x0C, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  1,  1,  1,  1,  1,  1,
+        0xFD, 0x0C, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0,  0,  0,  1,  0,  0,  0,
+        0xFD, 0x93, 0x02, // i32x4.relaxed_dot_i8x16_i7x16_add_s (0x113)
+    };
+    const bytes = try oneFuncModule(testing.allocator, 0x7B, &body);
+    defer testing.allocator.free(bytes);
+    var e2e = try setupModule(bytes);
+    defer e2e.deinit();
+    const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
+    const expected = [_]u8{ 11, 0, 0, 0, 27, 0, 0, 0, 43, 0, 0, 0, 59, 0, 0, 0 };
     try testing.expectEqualSlices(u8, &expected, &r[0].v128);
 }
 
