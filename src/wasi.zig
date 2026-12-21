@@ -143,6 +143,14 @@ pub const WasiCtx = struct {
     }
 };
 
+/// enum のフィールド数（Zig 0.16/0.17 両対応）。
+fn enumFieldCount(comptime T: type) usize {
+    const info = @typeInfo(T).@"enum";
+    const TI = @TypeOf(info);
+    if (comptime @hasField(TI, "field_names")) return info.field_names.len;
+    return info.fields.len;
+}
+
 /// host 関数のインデックス（`hostFuncs` が返す配列の添字）。
 /// import 名（`wasi_snapshot_preview1.<name>`）と 1:1 対応し、
 /// `std.meta.stringToEnum(Fn, name)` で解決できる。
@@ -470,7 +478,7 @@ pub fn hostDeclaredTypeCompatible(f: Fn, declared: FuncType) bool {
 
 /// WASI host 関数のレジストリを `Fn` の宣言順で返す。
 /// 各要素の `userdata` は `ctx` に束縛される。
-pub fn hostFuncs(ctx: *WasiCtx) [std.meta.fields(Fn).len]HostFunc {
+pub fn hostFuncs(ctx: *WasiCtx) [enumFieldCount(Fn)]HostFunc {
     return .{
         .{ .type = signature(.args_get), .userdata = ctx, .func = argsGet },
         .{ .type = signature(.args_sizes_get), .userdata = ctx, .func = argsSizesGet },
@@ -505,7 +513,7 @@ const TestFixture = struct {
         return .{
             .st = Store.init(testing.allocator),
             .w = WasiCtx.init(testing.allocator, &.{ "prog", "arg1" }, &.{"A=1"}),
-            .mem = [_]u8{0} ** 256,
+            .mem = @as([256]u8, @splat(0)),
         };
     }
 
@@ -522,10 +530,18 @@ const TestFixture = struct {
 test "errno values are sequential" {
     // 全 77 値を検証。この列挙値は ABI に見えるので、並びや番号の
     // 入れ替わり・欠落を完全一致で確認する。
-    const fields = @typeInfo(Errno).@"enum".fields;
-    try testing.expectEqual(@as(usize, 77), fields.len);
-    inline for (fields, 0..) |f, i| {
-        try testing.expectEqual(@as(u16, @intCast(i)), @intFromEnum(@field(Errno, f.name)));
+    const info = @typeInfo(Errno).@"enum";
+    const TypeInfo = @TypeOf(info);
+    const names: []const [:0]const u8 = if (comptime @hasField(TypeInfo, "field_names"))
+        info.field_names
+    else blk: {
+        comptime var n: [info.fields.len][:0]const u8 = undefined;
+        inline for (info.fields, 0..) |f, i| n[i] = f.name;
+        break :blk &n;
+    };
+    try testing.expectEqual(@as(usize, 77), names.len);
+    inline for (names, 0..) |name, i| {
+        try testing.expectEqual(@as(u16, @intCast(i)), @intFromEnum(@field(Errno, name)));
     }
 }
 

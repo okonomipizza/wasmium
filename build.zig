@@ -110,8 +110,12 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
 
     // This allows the user to pass arguments to the application in the build
-    // command itself, like this: `zig build run -- arg1 arg2 etc`
-    if (b.args) |args| {
+    // command itself, like this: `zig build run -- arg1 arg2 etc`.
+    // Zig 0.17.1 では `b.args` が削除され `Run.addPassthruArgs()` になったため、
+    // 両バージョンで `zig build run -- ...` が動くよう切り替える。
+    if (comptime @hasDecl(@typeInfo(@TypeOf(run_cmd)).pointer.child, "addPassthruArgs")) {
+        run_cmd.addPassthruArgs();
+    } else if (b.args) |args| {
         run_cmd.addArgs(args);
     }
 
@@ -166,10 +170,22 @@ pub fn build(b: *std.Build) void {
     // エクスポートされない（export fn / @export だけでは不十分）。
     state_wasm.root_module.export_symbol_names = &.{ "bump", "tick" };
 
+    // カスタムホストモジュール (`zatta.answer`) をインポートするテスト用。
+    const hostcall_wasm = b.addExecutable(.{
+        .name = "hostcall",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("testdata/hostcall.zig"),
+            .target = wasi_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    hostcall_wasm.root_module.export_symbol_names = &.{"ask"};
+
     // コンパイル済み wasm のパスを統合テストへ渡す。
     const opts = b.addOptions();
     opts.addOptionPath("hw_wasm_path", hw_wasm.getEmittedBin());
     opts.addOptionPath("state_wasm_path", state_wasm.getEmittedBin());
+    opts.addOptionPath("hostcall_wasm_path", hostcall_wasm.getEmittedBin());
 
     const integration_mod = b.createModule(.{
         .root_source_file = b.path("test/integration.zig"),

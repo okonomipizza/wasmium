@@ -107,7 +107,7 @@ fn readSleb(self: *Reader, comptime T: type) Error!T {
     comptime {
         if (T != i32 and T != i64) @compileError("readSleb supports i32/i64 only");
     }
-    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const U = @Int(.unsigned, @bitSizeOf(T));
     const bits: usize = @bitSizeOf(T);
     const max_bytes: usize = (bits + 6) / 7;
     var result: U = 0;

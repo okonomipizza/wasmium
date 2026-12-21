@@ -1,8 +1,20 @@
 //! モジュール読み込み・インポート解決・実行を束ねる Engine 層。
 //!
-//! 現時点では WASI preview1 インポートの解決と単一（または複数）モジュールの
-//! 実行に対応する。将来はインポート＝他インスタンスのエクスポート（リンク）や
+//! インポート解決は関数インポートのみ対応する:
+//! - WASI preview1（`wasi_snapshot_preview1`）は常に登録済み。
+//! - それ以外のモジュール名は `registerHostModule()` で登録したカスタム
+//!   ホストモジュールから名前（モジュール名 + 関数名）で解決する。未登録の
+//!   モジュール/関数はロード時にエラーになるため、「どのインポートが満た
+//!   せるか」がそのままケーパビリティになる。
+//! 将来はインポート＝他インスタンスのエクスポート（リンク）や
 //! 権限ラップ（permissions_hash）をここに追加する。
+//!
+//! ホスト関数レジストリ:
+//! - WASI の 17 関数が添字 0..16（`wasi.Fn` の宣言順）を占める。
+//! - カスタムホスト関数は登録順に 17 以降へ並び、`Code.host` はこの添字。
+//!   snapshot にはネイティブ実装を含めず添字のみを保存する。復元は
+//!   `resumeFrom()` →（カスタム分があれば同じ順序で）`registerHostModule()`
+//!   の順に行い、実行時に関数ポインタと userdata が再バインドされる。
 //!
 //! メモリ所有の分担:
 //! - `store`: 関数・メモリ・グローバル・テーブルの本体を所有する。
@@ -29,25 +41,99 @@ const Extern = instance.Extern;
 /// WASI preview1 の単一フラットモジュール名。
 pub const wasi_module_name = "wasi_snapshot_preview1";
 
+/// ホスト関数レジストリ全体（WASI + カスタム）の最大長。`store.Code.host` は
+/// u32 だが、snapshot では `Code` を 1 バイトタグ + ペイロードで書くため、
+/// `FuncInst.code` が 1 バイトに収まる範囲（255 以下）に制限する。
+pub const max_host_funcs: usize = 255;
+
 pub const Error = error{
-    /// インポートのモジュール名が解決できない（現状 WASI 以外）。
+    /// インポートのモジュール名が WASI にも登録済みホストモジュールにも無い。
     UnknownImportModule,
     /// WASI インポート名が `wasi.Fn` に存在しない。
     UnknownWasiImport,
+    /// 登録済みホストモジュールにインポート名が無い。
+    UnknownHostImport,
     /// WASI インポートが関数でない（WASI インポートは全て関数のはず）。
     WasiImportNotFunc,
+    /// カスタムホストモジュールのインポートが関数でない（非関数値は未対応）。
+    HostImportNotFunc,
     /// WASI インポートの宣言型が host 実装と両立しない。
     WasiImportTypeMismatch,
+    /// カスタムホストインポートの宣言型が登録済み関数型と両立しない。
+    HostImportTypeMismatch,
     /// インポートの型インデックスが範囲外。
     InvalidTypeIndex,
+    /// `registerHostModule` / `addHostFunc` の引数が不正（空のモジュール名・
+    /// 関数名、WASI モジュール名の再登録、同名モジュール/関数の重複、
+    /// WASI の関数名の再利用）。
+    InvalidHostModule,
+    /// 登録するホスト関数がレジストリ上限（`max_host_funcs`）を超える。
+    TooManyHostFuncs,
     /// エントリポイント（`_start` または start セクション）が無い。
     NoEntryPoint,
     /// 名前付きエクスポートが見つからない。
     UnknownExport,
-} || interp.Error || instance.Error || decoder.Error;
+} || interp.Error || instance.Error || decoder.Error || snap.DeserializeError;
+
+/// `registerHostModule` / `addHostFunc` に渡すホスト関数 1 つ分の定義。
+pub const HostFunc = struct {
+    /// モジュール内の関数名（`(import "<module>" "<name>")` の `<name>`）。
+    /// `registerHostModule` / `addHostFunc` がコピーして所有する。
+    name: []const u8,
+    type: module.FuncType,
+    /// 呼び出し時に `HostCtx.userdata` として渡される値。
+    userdata: ?*anyopaque = null,
+    /// 実装。args は `type.params` と同数、results は `type.results` と同数の
+    /// 出力バッファ。
+    func: *const fn (ctx: interp.HostCtx, args: []const Value, results: []Value) interp.Error!void,
+};
+
+/// 登録済みのカスタムホストモジュール 1 つ分。
+const HostModule = struct {
+    /// モジュール名（WASM の `(import "name" ...)` の "name"）。呼び出し側から
+    /// 借用する（`registerHostModule` はコピーしない）。
+    name: []const u8,
+    /// このモジュールに属するホスト関数のレジストリ上の開始添字。
+    func_start: usize,
+    /// モジュール内の関数名（`func_names[i]` はレジストリ添字
+    /// `func_start + i` に対応）。`registerHostModule` がコピーして所有する。
+    func_names: [][]const u8,
+};
 
 /// 読み込み済みのモジュール 1 つ分。
 const Loaded = snap.Loaded;
+
+/// ホスト関数の実装型 `host_type` に対して、モジュールが宣言したインポート
+/// 型 `declared` が安全に呼び出せるか。`wasi.hostDeclaredTypeCompatible` と
+/// 同じ規則（結果型は完全一致、引数型は host 署名の接頭辞と一致し、余分な
+/// 引数は無視してよい）を任意のホスト関数に適用する。
+pub fn hostDeclaredTypeCompatible(host_type: module.FuncType, declared: module.FuncType) bool {
+    if (declared.results.len != host_type.results.len) return false;
+    if (declared.params.len < host_type.params.len) return false;
+    for (host_type.params, 0..) |sp, i| {
+        if (!declared.params[i].eql(sp)) return false;
+    }
+    for (host_type.results, 0..) |sr, i| {
+        if (!declared.results[i].eql(sr)) return false;
+    }
+    return true;
+}
+
+/// 所有権を移譲したバイト列から `ArrayList(u8)` を組み立てる（再確保せずに
+/// そのまま items として使う）。0.17 の `pointer_stability` フィールド等、
+/// バージョン差のある内部フィールドを触らずに済ませるため init を使う。
+fn listFromOwnedBytes(alloc: std.mem.Allocator, bytes: []u8) std.ArrayList(u8) {
+    var list: std.ArrayList(u8) = .empty;
+    list.items = bytes;
+    list.capacity = bytes.len;
+    // 0.17 では `pointer_stability: std.debug.SafetyLock` を持ち、`.{}` で
+    // 既定値（runtime safety なしなら unknown）になる。0.16 には無いフィールド。
+    if (@typeInfo(@TypeOf(list)) == .@"struct" and @hasField(@TypeOf(list), "pointer_stability")) {
+        @field(list, "pointer_stability") = .{};
+    }
+    _ = alloc;
+    return list;
+}
 
 pub const Engine = struct {
     alloc: std.mem.Allocator,
@@ -55,7 +141,13 @@ pub const Engine = struct {
     /// WASI コンテキスト。`hostFuncs` の userdata が指すため、Engine の
     /// 移動でアドレスが変わらないようヒープに置く。
     wasi_ctx: *wasi.WasiCtx,
-    host_funcs: [std.meta.fields(wasi.Fn).len]interp.HostFunc,
+    /// ホスト関数レジストリ。先頭に WASI の 17 関数（`wasi.Fn` の宣言順）、
+    /// 続けて `registerHostModule` で登録した関数が登録順に並ぶ。
+    /// `store.Code.host` はこの配列の添字。Engine の移動で関数の userdata
+    /// が指す先（wasi_ctx 等）のアドレスが変わらないよう、本体はヒープに置く。
+    host_funcs: std.ArrayList(interp.HostFunc),
+    /// 登録済みのカスタムホストモジュール（登録順）。
+    host_modules: std.ArrayList(HostModule),
     loaded: std.ArrayList(Loaded),
     /// `resumeFrom` で復元した args/environ を所有するアリーナ。
     /// `init` 経由の場合は空（args/environ は借用のまま）。
@@ -65,11 +157,19 @@ pub const Engine = struct {
         const ctx = try alloc.create(wasi.WasiCtx);
         errdefer alloc.destroy(ctx);
         ctx.* = wasi.WasiCtx.init(alloc, args, environ);
+
+        var funcs: std.ArrayList(interp.HostFunc) = .empty;
+        errdefer funcs.deinit(alloc);
+        const wasi_funcs = wasi.hostFuncs(ctx);
+        try funcs.ensureTotalCapacity(alloc, max_host_funcs);
+        funcs.appendSliceAssumeCapacity(&wasi_funcs);
+
         return .{
             .alloc = alloc,
             .store = Store.init(alloc),
             .wasi_ctx = ctx,
-            .host_funcs = wasi.hostFuncs(ctx),
+            .host_funcs = funcs,
+            .host_modules = .empty,
             .loaded = .empty,
             .resume_arena = std.heap.ArenaAllocator.init(alloc),
         };
@@ -81,14 +181,157 @@ pub const Engine = struct {
             l.arena.deinit();
         }
         self.loaded.deinit(self.alloc);
+        for (self.host_modules.items) |hm| {
+            for (hm.func_names) |n| self.alloc.free(n);
+            self.alloc.free(hm.func_names);
+        }
+        self.host_modules.deinit(self.alloc);
+        self.host_funcs.deinit(self.alloc);
         self.store.deinit();
         self.wasi_ctx.deinit();
         self.alloc.destroy(self.wasi_ctx);
         self.resume_arena.deinit();
     }
 
+    /// カスタムホストモジュールを登録し、その wasm の `(import "<name>" "<fn>")`
+    /// を解決できるようにする。`funcs[i].func` が呼ばれるときの `userdata` は
+    /// `funcs[i].userdata` がそのまま渡される。
+    ///
+    /// - `name` は呼び出し側が所有する（Engine の生存期間中有効であること）。
+    ///   関数名はコピーする。
+    /// - 同じモジュール名の再登録、WASI モジュール名、同一モジュール内の
+    ///   関数名重複、WASI の関数名の再利用は `error.InvalidHostModule`。
+    /// - レジストリが `max_host_funcs` を超える場合は
+    ///   `error.TooManyHostFuncs`。
+    /// - 既にロードしたモジュールには影響しない（ロード時の解決済み添字が
+    ///   レジストリの並びに依存する）。
+    pub fn registerHostModule(self: *Engine, name: []const u8, funcs: []const HostFunc) Error!void {
+        const defs = try self.alloc.alloc(HostFunc, funcs.len);
+        defer self.alloc.free(defs);
+        @memcpy(defs, funcs);
+        return self.registerHostFuncs(name, defs);
+    }
+
+    /// 単一のホスト関数をモジュールへ追加する。モジュールが未登録なら
+    /// 新規に登録する。同じモジュール名への複数回の呼び出しは登録順に
+    /// 関数を追加していく。`registerHostModule` の後に続けて呼ぶことは
+    /// できない（モジュール単位の登録になっている。再登録は
+    /// `InvalidHostModule`）。
+    pub fn addHostFunc(self: *Engine, module_name: []const u8, func: HostFunc) Error!void {
+        if (module_name.len == 0 or func.name.len == 0) return error.InvalidHostModule;
+        if (std.mem.eql(u8, module_name, wasi_module_name)) return error.InvalidHostModule;
+        if (std.meta.stringToEnum(wasi.Fn, func.name) != null) return error.InvalidHostModule;
+        const existing = self.findHostModule(module_name);
+        if (existing) |hm| {
+            for (hm.func_names) |n| {
+                if (std.mem.eql(u8, n, func.name)) return error.InvalidHostModule;
+            }
+        }
+        if (self.host_funcs.items.len + 1 > max_host_funcs) return error.TooManyHostFuncs;
+
+        const copied = try self.alloc.dupe(u8, func.name);
+        var copied_owned = false;
+        errdefer if (!copied_owned) self.alloc.free(copied);
+        try self.host_funcs.ensureUnusedCapacity(self.alloc, 1);
+
+        if (existing) |hm| {
+            const names = try self.alloc.alloc([]const u8, hm.func_names.len + 1);
+            @memcpy(names[0..hm.func_names.len], hm.func_names);
+            names[hm.func_names.len] = copied;
+            copied_owned = true;
+            self.alloc.free(hm.func_names);
+            hm.func_names = names;
+            self.host_funcs.appendAssumeCapacity(.{
+                .type = func.type,
+                .userdata = func.userdata,
+                .func = func.func,
+            });
+            return;
+        }
+
+        try self.host_modules.ensureUnusedCapacity(self.alloc, 1);
+        const names = try self.alloc.alloc([]const u8, 1);
+        names[0] = copied;
+        copied_owned = true;
+        self.host_funcs.appendAssumeCapacity(.{
+            .type = func.type,
+            .userdata = func.userdata,
+            .func = func.func,
+        });
+        self.host_modules.appendAssumeCapacity(.{
+            .name = module_name,
+            .func_start = self.host_funcs.items.len - 1,
+            .func_names = names,
+        });
+    }
+
+    fn findHostModule(self: *Engine, module_name: []const u8) ?*HostModule {
+        for (self.host_modules.items) |*hm| {
+            if (std.mem.eql(u8, hm.name, module_name)) return hm;
+        }
+        return null;
+    }
+
+    fn registerHostFuncs(self: *Engine, name: []const u8, funcs: []const HostFunc) Error!void {
+        if (name.len == 0) return error.InvalidHostModule;
+        if (std.mem.eql(u8, name, wasi_module_name)) return error.InvalidHostModule;
+        for (self.host_modules.items) |hm| {
+            if (std.mem.eql(u8, hm.name, name)) return error.InvalidHostModule;
+        }
+        if (self.host_funcs.items.len + funcs.len > max_host_funcs) return error.TooManyHostFuncs;
+
+        const names = try self.alloc.alloc([]const u8, funcs.len);
+        var names_init: usize = 0;
+        errdefer {
+            for (names[0..names_init]) |n| self.alloc.free(n);
+            self.alloc.free(names);
+        }
+        for (funcs, 0..) |f, i| {
+            if (f.name.len == 0) return error.InvalidHostModule;
+            if (std.meta.stringToEnum(wasi.Fn, f.name) != null) return error.InvalidHostModule;
+            for (names[0..i]) |prev| {
+                if (std.mem.eql(u8, prev, f.name)) return error.InvalidHostModule;
+            }
+            names[i] = try self.alloc.dupe(u8, f.name);
+            names_init = i + 1;
+        }
+        try self.host_funcs.ensureUnusedCapacity(self.alloc, funcs.len);
+        try self.host_modules.ensureUnusedCapacity(self.alloc, 1);
+
+        const start = self.host_funcs.items.len;
+        for (funcs) |f| {
+            self.host_funcs.appendAssumeCapacity(.{
+                .type = f.type,
+                .userdata = f.userdata,
+                .func = f.func,
+            });
+        }
+        self.host_modules.appendAssumeCapacity(.{
+            .name = name,
+            .func_start = start,
+            .func_names = names,
+        });
+    }
+
+    /// 登録済みカスタムホスト関数のレジストリ添字を名前で引く。
+    /// 見つからなければ null。`host_modules` の添字と `func_names` の添字から
+    /// 組み立てる（WASI 分の添字は含まない）。
+    fn findHostFunc(self: *const Engine, module_name: []const u8, func_name: []const u8) ?u32 {
+        for (self.host_modules.items) |hm| {
+            if (!std.mem.eql(u8, hm.name, module_name)) continue;
+            for (hm.func_names, 0..) |n, i| {
+                if (std.mem.eql(u8, n, func_name)) return @intCast(hm.func_start + i);
+            }
+        }
+        return null;
+    }
+
     /// 現在の実行時状態（Store + loaded + WasiCtx）を snapshot バイト列へ
     /// 直列化する。返り値は呼び出し側が `alloc.free` で解放する。
+    ///
+    /// ホスト関数のネイティブ実装は含まれない（`Code.host` の添字のみ）。
+    /// カスタムホスト関数を使う Engine の復元では、`resumeFrom()` の後に
+    /// 同じ順序で `registerHostModule()`（/ `addHostFunc()`）を呼び直すこと。
     pub fn snapshot(self: *const Engine, alloc: std.mem.Allocator) snap.SerializeError![]u8 {
         return snap.serializeEngine(alloc, &self.store, self.loaded.items, self.wasi_ctx);
     }
@@ -96,7 +339,13 @@ pub const Engine = struct {
     /// snapshot バイト列から新しい Engine を復元する。`run` / `invoke` を
     /// そのまま続行できる（グローバル・メモリ・stdout/stderr・exit_code・
     /// args/environ が保存される）。
-    pub fn resumeFrom(alloc: std.mem.Allocator, bytes: []const u8) snap.DeserializeError!Engine {
+    ///
+    /// 復元直後は WASI のみが登録されている。snapshot がカスタムホスト関数の
+    /// 添字を含む場合、`registerHostModule()` / `addHostFunc()` で同じ内容を
+    /// 同じ順序で登録する必要がある（`Code.host` の添字は登録順で決まる）。
+    /// 足りないと実行時に `error.InvalidHostFuncIndex`、型が異なると
+    /// 未定義動作になるため、ホスト側で一致を保証すること。
+    pub fn resumeFrom(alloc: std.mem.Allocator, bytes: []const u8) Error!Engine {
         var data = try snap.deserializeEngine(alloc, bytes);
         errdefer data.deinit();
 
@@ -106,24 +355,32 @@ pub const Engine = struct {
             .alloc = alloc,
             .args = data.args,
             .environ = data.environ,
-            .stdout = .{ .items = data.stdout, .capacity = data.stdout.len },
-            .stderr = .{ .items = data.stderr, .capacity = data.stderr.len },
+            .stdout = listFromOwnedBytes(alloc, data.stdout),
+            .stderr = listFromOwnedBytes(alloc, data.stderr),
             .exit_code = data.exit_code,
             .prng = .{ .s = data.prng_s },
         };
+
+        var funcs: std.ArrayList(interp.HostFunc) = .empty;
+        errdefer funcs.deinit(alloc);
+        const wasi_funcs = wasi.hostFuncs(ctx);
+        try funcs.ensureTotalCapacity(alloc, max_host_funcs);
+        funcs.appendSliceAssumeCapacity(&wasi_funcs);
 
         return .{
             .alloc = alloc,
             .store = data.store,
             .wasi_ctx = ctx,
-            .host_funcs = wasi.hostFuncs(ctx),
+            .host_funcs = funcs,
+            .host_modules = .empty,
             .loaded = data.loaded,
             .resume_arena = data.resume_arena,
         };
     }
 
-    /// モジュールをデコードし、WASI インポートを解決してインスタンス化する。
-    /// 返す値はこの Engine 内でのモジュールインデックス。
+    /// モジュールをデコードし、WASI および登録済みカスタムホストモジュールの
+    /// インポートを解決してインスタンス化する。返す値はこの Engine 内での
+    /// モジュールインデックス。
     ///
     /// `bytes` は参照を保持しない（デコード時に arena へコピーする）。
     pub fn load(self: *Engine, bytes: []const u8) Error!u32 {
@@ -170,7 +427,7 @@ pub const Engine = struct {
     }
 
     /// モジュールのインポート（順序通り）を「解決済み外部値」へ変換する。
-    /// 現状は WASI preview1 の関数インポートのみ対応。
+    /// WASI preview1 と登録済みカスタムホストモジュールの関数インポートに対応する。
     fn resolveImports(self: *Engine, m: *const Module) Error![]const Extern {
         const imports = try self.alloc.alloc(Extern, m.imports.len);
         errdefer self.alloc.free(imports);
@@ -181,7 +438,11 @@ pub const Engine = struct {
     }
 
     fn resolveImport(self: *Engine, m: *const Module, imp: module.Import) Error!Extern {
-        if (!std.mem.eql(u8, imp.module, wasi_module_name)) return error.UnknownImportModule;
+        if (std.mem.eql(u8, imp.module, wasi_module_name)) return self.resolveWasiImport(m, imp);
+        return self.resolveCustomImport(m, imp);
+    }
+
+    fn resolveWasiImport(self: *Engine, m: *const Module, imp: module.Import) Error!Extern {
         const fn_enum = std.meta.stringToEnum(wasi.Fn, imp.name) orelse return error.UnknownWasiImport;
         const host_idx: u32 = @intFromEnum(fn_enum);
         const type_idx: u32 = switch (imp.desc) {
@@ -201,6 +462,38 @@ pub const Engine = struct {
             .code = .{ .host = host_idx },
         });
         return .{ .func = addr };
+    }
+
+    fn resolveCustomImport(self: *Engine, m: *const Module, imp: module.Import) Error!Extern {
+        const type_idx: u32 = switch (imp.desc) {
+            .func => |t| t,
+            else => {
+                // モジュールが登録されていなければ「未知モジュール」を優先して
+                // 返す（未登録インポートは従来どおり明示的に拒否する）。
+                if (!self.hasHostModule(imp.module)) return error.UnknownImportModule;
+                return error.HostImportNotFunc;
+            },
+        };
+        const host_idx = self.findHostFunc(imp.module, imp.name) orelse {
+            if (!self.hasHostModule(imp.module)) return error.UnknownImportModule;
+            return error.UnknownHostImport;
+        };
+        const func_type = m.funcType(type_idx) orelse return error.InvalidTypeIndex;
+        const host_type = self.host_funcs.items[host_idx].type;
+        if (!hostDeclaredTypeCompatible(host_type, func_type)) return error.HostImportTypeMismatch;
+
+        const addr = try self.store.allocateFunc(.{
+            .type = func_type,
+            .code = .{ .host = host_idx },
+        });
+        return .{ .func = addr };
+    }
+
+    fn hasHostModule(self: *const Engine, module_name: []const u8) bool {
+        for (self.host_modules.items) |hm| {
+            if (std.mem.eql(u8, hm.name, module_name)) return true;
+        }
+        return false;
     }
 
     /// 名前付きエクスポート関数を実行する。戻り値は `self.alloc` が所有する
@@ -229,7 +522,7 @@ pub const Engine = struct {
         defer self.alloc.free(instances);
         for (self.loaded.items, 0..) |*l, i| instances[i] = &l.instance;
 
-        var interpreter = Interpreter.init(self.alloc, &self.store, modules, instances, &self.host_funcs);
+        var interpreter = Interpreter.init(self.alloc, &self.store, modules, instances, self.host_funcs.items);
         defer interpreter.deinit();
         const results = try interpreter.invoke(addr, args);
         // インタプリタのスタックは defer で解放されるため、結果を所有する
@@ -676,4 +969,440 @@ test "engine rejects non-wasi import module" {
     defer engine.deinit();
 
     try testing.expectError(error.UnknownImportModule, engine.load(wasm));
+}
+
+/// カスタムホストモジュールの 1 関数 `(i32, i32) -> i32` をインポートし、
+/// `_start` エクスポートで引数 (20, 22) で呼んで結果を捨てる最小モジュール。
+/// type0 = (i32,i32)->i32（インポート）、type1 = ()->()（_start）。
+fn buildCustomImportWasm(a: std.mem.Allocator, module_name: []const u8, func_name: []const u8) ![]u8 {
+    var b = Builder{ .a = a };
+    try b.list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+
+    // 型セクション: type0=(i32,i32)->i32, type1=()->()。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(2);
+        try s.byte(0x60);
+        try s.uleb(2);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try s.byte(0x60);
+        try s.uleb(0);
+        try s.uleb(0);
+        try b.byte(1);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+
+    // インポート: module_name.func_name として type0。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str(module_name);
+        try s.str(func_name);
+        try s.byte(0x00);
+        try s.uleb(0);
+        try b.byte(2);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+
+    // 関数セクション: 1 個（start、type1）。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.uleb(1);
+        try b.byte(3);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+
+    // エクスポート: "_start" (func 1 = インポート 0 の次)。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str("_start");
+        try s.byte(0x00);
+        try s.uleb(1);
+        try b.byte(7);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+
+    // コードセクション: start 本体 = call add(20, 22); drop; end。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        var body = Builder{ .a = a };
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(20);
+        try body.byte(0x41);
+        try body.uleb(22);
+        try body.byte(0x10);
+        try body.uleb(0); // call 0 = add
+        try body.byte(0x1a); // drop
+        try body.byte(0x0b);
+        try s.uleb(body.list.items.len);
+        try s.list.appendSlice(a, body.list.items);
+        body.list.deinit(a);
+        try b.byte(10);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+
+    return b.list.toOwnedSlice(a);
+}
+
+/// (i32,i32)->i32 のホスト関数。`userdata` を `*i32` とみなし、
+/// 加算結果にその値を足す（userdata が渡ることの確認用）。
+fn hostAdd(ctx: interp.HostCtx, args: []const Value, results: []Value) interp.Error!void {
+    const bias: i32 = if (ctx.userdata) |p| @as(*i32, @ptrCast(@alignCast(p))).* else 0;
+    results[0] = .{ .i32 = args[0].i32 + args[1].i32 + bias };
+}
+
+/// () -> i32 のホスト関数（値 42 を返す）。
+fn hostAnswer(_: interp.HostCtx, _: []const Value, results: []Value) interp.Error!void {
+    results[0] = .{ .i32 = 42 };
+}
+
+/// () -> () のホスト関数 `userdata` のカウンタを +1 する。
+fn hostTick(ctx: interp.HostCtx, _: []const Value, _: []Value) interp.Error!void {
+    const c: *i32 = @ptrCast(@alignCast(ctx.userdata.?));
+    c.* += 1;
+}
+
+/// () -> () の no-op ホスト関数（型不一致テスト用）。
+fn hostNoop(_: interp.HostCtx, _: []const Value, _: []Value) interp.Error!void {}
+
+test "engine resolves custom host module import and invokes it" {
+    const a = testing.allocator;
+    const wasm = try buildCustomImportWasm(a, "zatta", "add");
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    var bias: i32 = 100;
+    try engine.registerHostModule("zatta", &.{
+        .{ .name = "add", .type = .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} }, .userdata = &bias, .func = hostAdd },
+    });
+
+    const module_idx = try engine.load(wasm);
+    try engine.run(module_idx);
+    // 20 + 22 + bias(100) = 142 が計算され、ホスト関数が userdata 付きで
+    // 呼ばれた（結果は drop されるので終了コードで確認）。
+    try testing.expectEqual(@as(?u32, 0), engine.exitCode());
+    // 実行後の直接 invoke でも同じホスト関数が呼ばれる。
+    const result = try engine.invoke(module_idx, "_start", &.{});
+    defer engine.alloc.free(result);
+    try testing.expectEqual(@as(usize, 0), result.len);
+}
+
+test "engine custom host func returns value to wasm" {
+    const a = testing.allocator;
+    // () -> i32 の type0 をインポートし、() -> i32 のエクスポートでそのまま返す。
+    var b = Builder{ .a = a };
+    try b.list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.byte(0x60);
+        try s.uleb(0);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try b.byte(1);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str("zatta");
+        try s.str("answer");
+        try s.byte(0x00);
+        try s.uleb(0);
+        try b.byte(2);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.uleb(0);
+        try b.byte(3);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str("answer");
+        try s.byte(0x00);
+        try s.uleb(1);
+        try b.byte(7);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        var body = Builder{ .a = a };
+        try body.uleb(0);
+        try body.byte(0x10);
+        try body.uleb(0); // call import0
+        try body.byte(0x0b);
+        try s.uleb(body.list.items.len);
+        try s.list.appendSlice(a, body.list.items);
+        body.list.deinit(a);
+        try b.byte(10);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    const wasm = try b.list.toOwnedSlice(a);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    try engine.registerHostModule("zatta", &.{
+        .{ .name = "answer", .type = .{ .params = &.{}, .results = &.{.i32} }, .func = hostAnswer },
+    });
+    const module_idx = try engine.load(wasm);
+    const result = try engine.invoke(module_idx, "answer", &.{});
+    defer engine.alloc.free(result);
+    try testing.expectEqual(@as(usize, 1), result.len);
+    try testing.expectEqual(@as(i32, 42), result[0].i32);
+}
+
+test "engine rejects unknown custom module and unknown custom func" {
+    const a = testing.allocator;
+    const wasm = try buildCustomImportWasm(a, "zatta", "add");
+    defer a.free(wasm);
+
+    // 未登録モジュール: 従来どおり UnknownImportModule。
+    var e1 = try Engine.init(a, &.{}, &.{});
+    defer e1.deinit();
+    try testing.expectError(error.UnknownImportModule, e1.load(wasm));
+
+    // 登録済みモジュールだが未登録関数: UnknownHostImport。
+    var e2 = try Engine.init(a, &.{}, &.{});
+    defer e2.deinit();
+    try e2.registerHostModule("zatta", &.{
+        .{ .name = "other", .type = .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} }, .func = hostAdd },
+    });
+    try testing.expectError(error.UnknownHostImport, e2.load(wasm));
+    // 失敗したインポート解決の host 関数割り当ては巻き戻る。
+    try testing.expectEqual(@as(usize, 0), e2.store.funcs.items.len);
+}
+
+test "engine rejects custom import with mismatched signature" {
+    const a = testing.allocator;
+    // モジュールは add(i32,i32)->i32 を宣言するが、登録した型は ()->()。
+    const wasm = try buildCustomImportWasm(a, "zatta", "add");
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    try engine.registerHostModule("zatta", &.{
+        .{ .name = "add", .type = .{ .params = &.{}, .results = &.{} }, .func = hostNoop },
+    });
+    try testing.expectError(error.HostImportTypeMismatch, engine.load(wasm));
+    try testing.expectEqual(@as(usize, 0), engine.store.funcs.items.len);
+    try testing.expectEqual(@as(usize, 0), engine.loaded.items.len);
+}
+
+test "engine addHostFunc registers incrementally and rejects duplicates" {
+    const a = testing.allocator;
+    const wasm = try buildCustomImportWasm(a, "zatta", "add");
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    // 1 関数ずつ登録し、同じモジュール名には追加されていく。
+    try engine.addHostFunc("zatta", .{ .name = "first", .type = .{ .params = &.{}, .results = &.{} }, .func = hostNoop });
+    try engine.addHostFunc("zatta", .{ .name = "add", .type = .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} }, .func = hostAdd });
+    // 重複・不正な登録は拒否される。
+    try testing.expectError(error.InvalidHostModule, engine.addHostFunc("zatta", .{ .name = "add", .type = .{ .params = &.{}, .results = &.{} }, .func = hostNoop }));
+    try testing.expectError(error.InvalidHostModule, engine.addHostFunc("zatta", .{ .name = "", .type = .{ .params = &.{}, .results = &.{} }, .func = hostNoop }));
+    try testing.expectError(error.InvalidHostModule, engine.addHostFunc("zatta", .{ .name = "fd_write", .type = .{ .params = &.{}, .results = &.{} }, .func = hostNoop }));
+    try testing.expectError(error.InvalidHostModule, engine.registerHostModule("zatta", &.{}));
+    try testing.expectError(error.InvalidHostModule, engine.registerHostModule(wasi_module_name, &.{}));
+    try testing.expectError(error.InvalidHostModule, engine.registerHostModule("", &.{}));
+
+    // `addHostFunc` で登録した `add` が解決・実行できる。
+    const module_idx = try engine.load(wasm);
+    try engine.run(module_idx);
+}
+
+test "engine rejects host func registration beyond registry limit" {
+    const a = testing.allocator;
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    const wasi_count = snap.enumFieldCount(wasi.Fn);
+    const funcs = try a.alloc(HostFunc, max_host_funcs);
+    defer a.free(funcs);
+    for (funcs, 0..) |*f, i| {
+        var buf: [8]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "f{d}", .{i});
+        f.* = .{
+            .name = try a.dupe(u8, name),
+            .type = .{ .params = &.{}, .results = &.{} },
+            .func = hostNoop,
+        };
+    }
+    defer for (funcs) |f| a.free(f.name);
+
+    // ちょうど上限に収まる場合は成功する。
+    try engine.registerHostModule("full", funcs[0 .. max_host_funcs - wasi_count]);
+    // 追加の 1 個は上限超過で拒否される。
+    try testing.expectError(error.TooManyHostFuncs, engine.addHostFunc("extra", funcs[0]));
+    try testing.expectError(error.TooManyHostFuncs, engine.registerHostModule("extra", funcs[0..1]));
+}
+
+test "engine snapshot and resume rebinds custom host functions" {
+    const a = testing.allocator;
+    // グローバル counter を 1 足して返すエクスポート。ホスト関数の呼び出しで
+    // 呼ばれた回数を数える。snapshot → resume 後も同じホスト関数を呼べる。
+    const wasm = try buildCounterWithHostCallWasm(a);
+    defer a.free(wasm);
+
+    var calls: i32 = 0;
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    try engine.registerHostModule("zatta", &.{
+        .{ .name = "tick", .type = .{ .params = &.{}, .results = &.{} }, .userdata = &calls, .func = hostTick },
+    });
+    const idx = try engine.load(wasm);
+    const r1 = try engine.invoke(idx, "bump", &.{});
+    defer engine.alloc.free(r1);
+    try testing.expectEqual(@as(i32, 1), r1[0].i32);
+    try testing.expectEqual(@as(i32, 1), calls);
+
+    const saved = try engine.snapshot(a);
+    defer a.free(saved);
+
+    // resume 後は同じ順序でホストモジュールを再登録する。
+    var calls2: i32 = 10;
+    var e2 = try Engine.resumeFrom(a, saved);
+    defer e2.deinit();
+    // 再登録前はレジストリ範囲外なので、実行は明示的エラーになる。
+    try testing.expectError(error.InvalidHostFuncIndex, e2.invoke(idx, "bump", &.{}));
+    try e2.registerHostModule("zatta", &.{
+        .{ .name = "tick", .type = .{ .params = &.{}, .results = &.{} }, .userdata = &calls2, .func = hostTick },
+    });
+    const r2 = try e2.invoke(idx, "bump", &.{});
+    defer e2.alloc.free(r2);
+    // グローバル counter は 1 → 2、新しい userdata のホスト関数が呼ばれる。
+    try testing.expectEqual(@as(i32, 2), r2[0].i32);
+    try testing.expectEqual(@as(i32, 11), calls2);
+}
+
+/// グローバル counter(i32, mutable, 初期値 0) と、`zatta.tick` を呼んで
+/// counter を +1 して返す `bump` エクスポートを持つモジュール。
+fn buildCounterWithHostCallWasm(a: std.mem.Allocator) ![]u8 {
+    var b = Builder{ .a = a };
+    try b.list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // 型: type0 = ()->(), type1 = ()->i32（bump）。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(2);
+        try s.byte(0x60);
+        try s.uleb(0);
+        try s.uleb(0);
+        try s.byte(0x60);
+        try s.uleb(0);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try b.byte(1);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // インポート: zatta.tick : type0。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str("zatta");
+        try s.str("tick");
+        try s.byte(0x00);
+        try s.uleb(0);
+        try b.byte(2);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // 関数: 1 個（bump : type1）。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.uleb(1);
+        try b.byte(3);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // グローバル: i32 mutable 初期値 0。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try s.byte(0x01);
+        try s.byte(0x41);
+        try s.uleb(0);
+        try s.byte(0x0b);
+        try b.byte(6);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // エクスポート: bump (func 1 = import 0 の次)。
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str("bump");
+        try s.byte(0x00);
+        try s.uleb(1);
+        try b.byte(7);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // コード: call tick; global.get 0; i32.const 1; i32.add; global.set 0; global.get 0; end
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        var body = Builder{ .a = a };
+        try body.uleb(0);
+        try body.byte(0x10);
+        try body.uleb(0); // call tick
+        try body.byte(0x23);
+        try body.uleb(0); // global.get 0
+        try body.byte(0x41);
+        try body.uleb(1); // i32.const 1
+        try body.byte(0x6a); // i32.add
+        try body.byte(0x24);
+        try body.uleb(0); // global.set 0
+        try body.byte(0x23);
+        try body.uleb(0); // global.get 0
+        try body.byte(0x0b);
+        try s.uleb(body.list.items.len);
+        try s.list.appendSlice(a, body.list.items);
+        body.list.deinit(a);
+        try b.byte(10);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    return b.list.toOwnedSlice(a);
 }

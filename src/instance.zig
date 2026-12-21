@@ -605,7 +605,7 @@ fn constDefaultStorage(storage: module.StorageType) Value {
             .i64 => .{ .i64 = 0 },
             .f32 => .{ .f32 = 0 },
             .f64 => .{ .f64 = 0 },
-            .v128 => .{ .v128 = [_]u8{0} ** 16 },
+            .v128 => .{ .v128 = @as([16]u8, @splat(0)) },
             .ref => |rt| value.nullValueForHeapType(rt.heap_type),
         },
     };

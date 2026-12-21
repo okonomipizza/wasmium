@@ -1232,7 +1232,7 @@ pub const Interpreter = struct {
             .i64 => .{ .i64 = 0 },
             .f32 => .{ .f32 = 0 },
             .f64 => .{ .f64 = 0 },
-            .v128 => .{ .v128 = [_]u8{0} ** 16 },
+            .v128 => .{ .v128 = @as([16]u8, @splat(0)) },
             .ref => |rt| value.nullValueForHeapType(rt.heap_type),
         };
     }
@@ -2699,7 +2699,7 @@ pub const Interpreter = struct {
     fn widen(comptime W: type, comptime high: bool, comptime signed: bool, a: anytype) W {
         const N = @typeInfo(W).vector.len;
         const SE = @typeInfo(@TypeOf(a)).vector.child;
-        const SU = std.meta.Int(.unsigned, @bitSizeOf(SE));
+        const SU = @Int(.unsigned, @bitSizeOf(SE));
         const WE = @typeInfo(W).vector.child;
         const offset = if (high) N else 0;
         var r: W = undefined;
@@ -2727,7 +2727,7 @@ pub const Interpreter = struct {
     fn extaddPairwise(comptime W: type, comptime signed: bool, a: anytype) W {
         const N = @typeInfo(W).vector.len;
         const SE = @typeInfo(@TypeOf(a)).vector.child;
-        const SU = std.meta.Int(.unsigned, @bitSizeOf(SE));
+        const SU = @Int(.unsigned, @bitSizeOf(SE));
         const WE = @typeInfo(W).vector.child;
         var r: W = undefined;
         inline for (0..N) |i| {
@@ -2757,8 +2757,8 @@ pub const Interpreter = struct {
         if (signed) {
             return @intCast(std.math.clamp(x, @as(SE, std.math.minInt(NE)), @as(SE, std.math.maxInt(NE))));
         }
-        const SU = std.meta.Int(.unsigned, @bitSizeOf(SE));
-        const NEU = std.meta.Int(.unsigned, @bitSizeOf(NE));
+        const SU = @Int(.unsigned, @bitSizeOf(SE));
+        const NEU = @Int(.unsigned, @bitSizeOf(NE));
         const xu: SU = @bitCast(x);
         const maxu: SU = @intCast(std.math.maxInt(NEU));
         const clamped: SU = @min(xu, maxu);
@@ -2794,7 +2794,7 @@ pub const Interpreter = struct {
     fn binIntCmp(self: *Interpreter, comptime T: type, comptime sign: enum { signed, unsigned }, op: Cmp) Error!void {
         const b = self.popIntT(T);
         const a = self.popIntT(T);
-        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const U = @Int(.unsigned, @bitSizeOf(T));
         const r = if (sign == .signed) switch (op) {
             .lt => a < b,
             .gt => a > b,
@@ -2831,7 +2831,7 @@ pub const Interpreter = struct {
     fn divInt(self: *Interpreter, comptime T: type, signed: bool) Error!void {
         const b = self.popIntT(T);
         const a = self.popIntT(T);
-        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const U = @Int(.unsigned, @bitSizeOf(T));
         if (signed) {
             if (b == 0) return error.IntegerDivideByZero;
             if (a == std.math.minInt(T) and b == -1) return error.IntegerOverflow;
@@ -2846,7 +2846,7 @@ pub const Interpreter = struct {
         const b = self.popIntT(T);
         const a = self.popIntT(T);
         if (b == 0) return error.IntegerDivideByZero;
-        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const U = @Int(.unsigned, @bitSizeOf(T));
         if (signed) {
             try self.pushIntT(T, @rem(a, b));
         } else {
@@ -2859,7 +2859,7 @@ pub const Interpreter = struct {
     fn shiftInt(self: *Interpreter, comptime T: type, op: Shift) Error!void {
         const b = self.popIntT(T);
         const a = self.popIntT(T);
-        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const U = @Int(.unsigned, @bitSizeOf(T));
         const S = std.math.Log2Int(T);
         const s: S = @truncate(@as(U, @bitCast(b)));
         const r = switch (op) {
@@ -2874,7 +2874,7 @@ pub const Interpreter = struct {
     fn rotInt(self: *Interpreter, comptime T: type, op: Rot) Error!void {
         const b = self.popIntT(T);
         const a = self.popIntT(T);
-        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const U = @Int(.unsigned, @bitSizeOf(T));
         const S = std.math.Log2Int(T);
         const s: S = @truncate(@as(U, @bitCast(b)));
         const r = switch (op) {
@@ -2980,17 +2980,17 @@ fn roundEven(comptime T: type, x: T) T {
 
 /// 下位 8 ビットを符号拡張（i32/i64.extend8_s）。
 fn sext8(comptime T: type, v: T) T {
-    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const U = @Int(.unsigned, @bitSizeOf(T));
     const b: u8 = @truncate(@as(U, @bitCast(v)));
     return @as(i8, @bitCast(b));
 }
 fn sext16(comptime T: type, v: T) T {
-    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const U = @Int(.unsigned, @bitSizeOf(T));
     const b: u16 = @truncate(@as(U, @bitCast(v)));
     return @as(i16, @bitCast(b));
 }
 fn sext32(comptime T: type, v: T) T {
-    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const U = @Int(.unsigned, @bitSizeOf(T));
     const b: u32 = @truncate(@as(U, @bitCast(v)));
     return @as(i32, @bitCast(b));
 }
@@ -5568,7 +5568,7 @@ test "i8x16.splat broadcasts a byte" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
-    try testing.expectEqualSlices(u8, &[_]u8{5} ** 16, &r[0].v128);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(5)), &r[0].v128);
 }
 
 test "i8x16.extract_lane_s sign-extends" {
@@ -5625,7 +5625,8 @@ test "i16x8.splat broadcasts little-endian lanes" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
-    try testing.expectEqualSlices(u8, &[_]u8{ 0x34, 0x12 } ** 8, &r[0].v128);
+    const expected = [16]u8{ 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12 };
+    try testing.expectEqualSlices(u8, &expected, &r[0].v128);
 }
 
 test "i32x4.extract_lane reads little-endian lane" {
@@ -5712,7 +5713,7 @@ test "i8x16.add adds lanes" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
-    try testing.expectEqualSlices(u8, &[_]u8{17} ** 16, &r[0].v128);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(17)), &r[0].v128);
 }
 
 test "i32x4.add wraps on overflow" {
@@ -5740,7 +5741,7 @@ test "i8x16.add_sat_s saturates signed" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
-    try testing.expectEqualSlices(u8, &[_]u8{127} ** 16, &r[0].v128);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(127)), &r[0].v128);
 }
 
 test "i8x16.add_sat_u saturates unsigned" {
@@ -5754,7 +5755,7 @@ test "i8x16.add_sat_u saturates unsigned" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
-    try testing.expectEqualSlices(u8, &[_]u8{255} ** 16, &r[0].v128);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(255)), &r[0].v128);
 }
 
 test "i16x8.mul multiplies lanes" {
@@ -5798,7 +5799,7 @@ test "i8x16.eq produces all-ones mask" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
-    try testing.expectEqualSlices(u8, &[_]u8{0xFF} ** 16, &r[0].v128);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0xFF)), &r[0].v128);
 }
 
 test "i8x16.neg wraps" {
@@ -6304,11 +6305,11 @@ test "v128.load8_splat broadcasts a single byte" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
-    try testing.expectEqualSlices(u8, &[_]u8{0xAB} ** 16, &r[0].v128);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0xAB)), &r[0].v128);
 }
 
 test "v128.store then v128.load round-trips" {
-    const data = [_]u8{0} ** 16;
+    const data = @as([16]u8, @splat(0));
     const body = [_]u8{
         0x41, 0x00, // i32.const 0（アドレスを先に push）
         0xFD, 0x0C, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, // v128.const（値）
@@ -6324,7 +6325,7 @@ test "v128.store then v128.load round-trips" {
 }
 
 test "v128.load8_lane replaces a single lane" {
-    const data = [_]u8{0xAB} ** 16;
+    const data = @as([16]u8, @splat(0xAB));
     const body = [_]u8{
         0x41, 0x00, // i32.const 0（アドレスを先に push）
         0xFD, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // v128.const（全 FF）
@@ -6335,13 +6336,13 @@ test "v128.load8_lane replaces a single lane" {
     var e2e = try setupModule(bytes);
     defer e2e.deinit();
     const r = try e2e.interp.invoke(e2e.inst.funcs[0], &.{});
-    var expected = [_]u8{0xFF} ** 16;
+    var expected = @as([16]u8, @splat(0xFF));
     expected[3] = 0xAB;
     try testing.expectEqualSlices(u8, &expected, &r[0].v128);
 }
 
 test "v128.store8_lane writes a single lane to memory" {
-    const data = [_]u8{0} ** 16;
+    const data = @as([16]u8, @splat(0));
     const body = [_]u8{
         0x41, 0x00, // i32.const 0（アドレスを先に push）
         0xFD, 0x0C, 0, 0, 0, 0xAB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v128.const（lane3=0xAB）
@@ -6369,7 +6370,7 @@ test "v128.load32_zero zero-extends to i64x2" {
 }
 
 test "v128.load out of bounds traps" {
-    const data = [_]u8{0} ** 4;
+    const data = @as([4]u8, @splat(0));
     // メモリは 1 ページ（65536 バイト）。末尾アドレス 65535 から 16 バイト読むと範囲外。
     const body = [_]u8{ 0x41, 0xFF, 0xFF, 0x03, 0xFD, 0x00, 0x00, 0x00 }; // i32.const 65535; v128.load
     const bytes = try oneFuncModuleMem(testing.allocator, 0x7B, &data, &body);
@@ -6380,7 +6381,7 @@ test "v128.load out of bounds traps" {
 }
 
 test "v128.load8_lane out-of-range lane traps" {
-    const data = [_]u8{0xAB} ** 16;
+    const data = @as([16]u8, @splat(0xAB));
     const body = [_]u8{
         0x41, 0x00,
         0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v128.const

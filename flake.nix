@@ -17,7 +17,7 @@
     {
       devShells.${system}.default = pkgs.mkShell {
         packages = [
-          pkgs.zigpkgs.master
+          pkgs.zigpkgs."0.17.1"
         ];
 
         shellHook = ''

@@ -69,7 +69,7 @@ pub const DeserializeError = error{
     InvalidModuleIndex,
     /// FuncInst.code.wasm.func が Module.funcs の範囲外。
     InvalidFunctionIndex,
-    /// FuncInst.code.host が host 関数レジストリの範囲外。
+    /// FuncInst.code.host が host 関数レジストリの表現範囲（0..255）外。
     InvalidHostIndex,
     TrailingData,
 };
@@ -82,27 +82,101 @@ pub const SerializeError = error{
     ExternRefNotSerializable,
 } || std.mem.Allocator.Error;
 
-/// リフレクションで直列化する enum / union のタグ値が、v8 のワイヤ表現と
-/// 一致することをコンパイル時に固定する（宣言順の変更で黙って壊れない）。
+/// `@typeInfo(T).@"enum"` のフィールド名の一覧を返す（Zig 0.16/0.17 両対応）。
+/// 0.17 では `field_names`、0.16 では `fields`（`name` を持つ要素）になる。
+fn enumFieldNames(comptime info: anytype) []const []const u8 {
+    const TI = @TypeOf(info);
+    if (comptime @hasField(TI, "field_names")) return info.field_names;
+    if (comptime @hasField(TI, "fields")) {
+        comptime var names: [info.fields.len][]const u8 = undefined;
+        inline for (info.fields, 0..) |f, i| names[i] = f.name;
+        return &names;
+    }
+    @compileError("unsupported enum type info");
+}
+
+/// `@typeInfo(T).@"enum"` の添字 `i` のフィールド値（Zig 0.16/0.17 両対応）。
+fn enumFieldValue(comptime info: anytype, comptime i: usize) comptime_int {
+    const TI = @TypeOf(info);
+    if (comptime @hasField(TI, "field_values")) return info.field_values[i];
+    return info.fields[i].value;
+}
+
+/// `@typeInfo(T).@"struct"` のフィールド名の一覧を返す（Zig 0.16/0.17 両対応）。
+fn structFieldNames(comptime info: anytype) []const []const u8 {
+    const TI = @TypeOf(info);
+    if (comptime @hasField(TI, "field_names")) return info.field_names;
+    if (comptime @hasField(TI, "fields")) {
+        comptime var names: [info.fields.len][]const u8 = undefined;
+        inline for (info.fields, 0..) |f, i| names[i] = f.name;
+        return &names;
+    }
+    @compileError("unsupported struct type info");
+}
+
+/// `@typeInfo(T).@"struct"` のフィールド型の一覧を返す（Zig 0.16/0.17 両対応）。
+fn structFieldTypes(comptime info: anytype) []const type {
+    const TI = @TypeOf(info);
+    if (comptime @hasField(TI, "field_types")) return info.field_types;
+    if (comptime @hasField(TI, "fields")) {
+        comptime var types: [info.fields.len]type = undefined;
+        inline for (info.fields, 0..) |f, i| types[i] = f.type;
+        return &types;
+    }
+    @compileError("unsupported struct type info");
+}
+
+/// `@typeInfo(T).@"union"` のフィールド名の一覧を返す（Zig 0.16/0.17 両対応）。
+fn unionFieldNames(comptime info: anytype) []const []const u8 {
+    return structFieldNames(info);
+}
+
+/// `@typeInfo(T).@"union"` のフィールド型の一覧を返す（Zig 0.16/0.17 両対応）。
+fn unionFieldTypes(comptime info: anytype) []const type {
+    return structFieldTypes(info);
+}
+
+/// enum 型のフィールド名の一覧（Zig 0.16/0.17 両対応）。`enumFieldNames` の
+/// 型から直接呼ぶための便利版。
+pub fn enumFieldNamesOf(comptime T: type) []const [:0]const u8 {
+    const info = @typeInfo(T).@"enum";
+    if (comptime @hasField(@TypeOf(info), "field_names")) return info.field_names;
+    return blk: {
+        const names = comptime array: {
+            var result: [info.fields.len][:0]const u8 = undefined;
+            for (info.fields, 0..) |f, i| result[i] = f.name;
+            break :array result;
+        };
+        break :blk &names;
+    };
+}
+
+/// enum 型のフィールド数（Zig 0.16/0.17 両対応）。
+pub fn enumFieldCount(comptime T: type) usize {
+    return enumFieldNamesOf(T).len;
+}
+
+/// enum / union のタグが v8 のワイヤ表現（宣言順）と一致することを固定する。
 fn assertWireTags(comptime T: type, comptime expected: []const []const u8) void {
-    const fields = switch (@typeInfo(T)) {
-        .@"union" => @typeInfo(std.meta.Tag(T)).@"enum".fields,
-        .@"enum" => @typeInfo(T).@"enum".fields,
+    const info = switch (@typeInfo(T)) {
+        .@"union" => @typeInfo(std.meta.Tag(T)).@"enum",
+        .@"enum" => @typeInfo(T).@"enum",
         else => @compileError("not enum/union: " ++ @typeName(T)),
     };
-    if (fields.len != expected.len) @compileError("wire tag count changed: " ++ @typeName(T));
-    inline for (fields, expected, 0..) |f, name, i| {
-        if (!std.mem.eql(u8, f.name, name) or f.value != i) {
+    const names = comptime enumFieldNames(info);
+    if (names.len != expected.len) @compileError("wire tag count changed: " ++ @typeName(T));
+    inline for (expected, 0..) |name, i| {
+        if (!std.mem.eql(u8, names[i], name) or enumFieldValue(info, i) != i) {
             @compileError("wire tag order changed: " ++ @typeName(T));
         }
     }
 }
 
 fn assertFieldOrder(comptime T: type, comptime expected: []const []const u8) void {
-    const fields = @typeInfo(T).@"struct".fields;
-    if (fields.len != expected.len) @compileError("field count changed: " ++ @typeName(T));
-    inline for (fields, expected) |f, name| {
-        if (!std.mem.eql(u8, f.name, name)) {
+    const names = comptime structFieldNames(@typeInfo(T).@"struct");
+    if (names.len != expected.len) @compileError("field count changed: " ++ @typeName(T));
+    inline for (expected, 0..) |name, i| {
+        if (!std.mem.eql(u8, names[i], name)) {
             @compileError("field order changed: " ++ @typeName(T));
         }
     }
@@ -288,8 +362,10 @@ fn writeAuto(w: *Writer, comptime T: type, v: T) SerializeError!void {
             try w.optAddr(v);
         },
         .@"struct" => |info| {
-            inline for (info.fields) |f| {
-                try writeAuto(w, f.type, @field(v, f.name));
+            const names = comptime structFieldNames(info);
+            const types = comptime structFieldTypes(info);
+            inline for (names, types) |name, ftype| {
+                try writeAuto(w, ftype, @field(v, name));
             }
         },
         .@"union" => {
@@ -320,17 +396,20 @@ fn writeList(w: *Writer, comptime T: type, items: []const T) SerializeError!void
 }
 
 fn containsValue(comptime T: type) bool {
+    @setEvalBranchQuota(100000);
     if (T == Value) return true;
     return switch (@typeInfo(T)) {
         .optional => |opt| containsValue(opt.child),
         .array => |arr| containsValue(arr.child),
         .pointer => |ptr| ptr.size == .slice and containsValue(ptr.child),
         .@"struct" => |info| blk: {
-            inline for (info.fields) |f| if (containsValue(f.type)) break :blk true;
+            const types = comptime structFieldTypes(info);
+            inline for (types) |ftype| if (containsValue(ftype)) break :blk true;
             break :blk false;
         },
         .@"union" => |info| blk: {
-            inline for (info.fields) |f| if (containsValue(f.type)) break :blk true;
+            const types = comptime unionFieldTypes(info);
+            inline for (types) |ftype| if (containsValue(ftype)) break :blk true;
             break :blk false;
         },
         else => false,
@@ -598,8 +677,10 @@ fn readAuto(a: std.mem.Allocator, r: *Reader, comptime T: type) DeserializeError
         },
         .@"struct" => |info| {
             var result: T = undefined;
-            inline for (info.fields) |f| {
-                @field(result, f.name) = try readAuto(a, r, f.type);
+            const names = comptime structFieldNames(info);
+            const types = comptime structFieldTypes(info);
+            inline for (names, types) |name, ftype| {
+                @field(result, name) = try readAuto(a, r, ftype);
             }
             return result;
         },
@@ -636,8 +717,11 @@ fn autoInvalidTagError(comptime T: type) DeserializeError {
 }
 
 fn autoUnionPayloadType(comptime T: type, comptime name: []const u8) type {
-    inline for (@typeInfo(T).@"union".fields) |f| {
-        if (std.mem.eql(u8, f.name, name)) return f.type;
+    const info = @typeInfo(T).@"union";
+    const names = comptime unionFieldNames(info);
+    const types = comptime unionFieldTypes(info);
+    inline for (names, types) |n, ftype| {
+        if (std.mem.eql(u8, n, name)) return ftype;
     }
     @compileError("unknown union field: " ++ name);
 }
@@ -1165,9 +1249,17 @@ fn validateEngine(alloc: std.mem.Allocator, s: *const Store, loaded: []const Loa
                 if (!f.type.eql(expected)) return error.InvalidValType;
             },
             .host => |h| {
-                if (h >= std.meta.fields(wasi.Fn).len) return error.InvalidHostIndex;
-                const fn_enum: wasi.Fn = @enumFromInt(h);
-                if (!wasi.hostDeclaredTypeCompatible(fn_enum, f.type)) return error.InvalidValType;
+                // 添字はホスト関数レジストリ（WASI 17 関数 + カスタムホスト
+                // 関数、最大 255。`Code` を 1 バイトタグ + ペイロードで書くため）。
+                // レジストリ本体は snapshot に含まれず、カスタム分は復元側の
+                // `Engine.registerHostModule` が同じ順序で再構築する。
+                // カスタム分の添字がレジストリ長に収まること・実装型との一致は
+                // 実行時に `Interpreter.enterFunction` が検査する。
+                if (h > std.math.maxInt(u8)) return error.InvalidHostIndex;
+                if (h < enumFieldCount(wasi.Fn)) {
+                    const fn_enum: wasi.Fn = @enumFromInt(h);
+                    if (!wasi.hostDeclaredTypeCompatible(fn_enum, f.type)) return error.InvalidValType;
+                }
             },
         }
     }
@@ -2704,6 +2796,32 @@ test "validateEngine rejects out-of-range code references" {
 
     sample.store.funcs.items[1].code = .{ .host = std.math.maxInt(u32) };
     try testing.expectError(error.InvalidHostIndex, validateEngine(testing.allocator, &sample.store, &loaded));
+}
+
+test "validateEngine accepts custom host indices and checks wasi host types" {
+    const alloc = testing.allocator;
+    var sample = try buildStoreAndLoaded(alloc);
+    defer sample.loaded.instance.deinit(alloc);
+    defer sample.loaded.arena.deinit();
+    defer sample.store.deinit();
+
+    const loaded = [_]Loaded{sample.loaded};
+    const wasi_count = enumFieldCount(wasi.Fn);
+
+    // カスタムホスト関数の添字（WASI 17 関数の後ろ）は Code の 1 バイト制約
+    // （255 以下）にあれば有効。実装の型は snapshot に含まれないため、
+    // 範囲（0..255）だけを検証する。
+    sample.store.funcs.items[1].code = .{ .host = @intCast(wasi_count) };
+    try validateEngine(alloc, &sample.store, &loaded);
+    sample.store.funcs.items[1].code = .{ .host = std.math.maxInt(u8) };
+    try validateEngine(alloc, &sample.store, &loaded);
+    sample.store.funcs.items[1].code = .{ .host = std.math.maxInt(u8) + 1 };
+    try testing.expectError(error.InvalidHostIndex, validateEngine(alloc, &sample.store, &loaded));
+
+    // WASI 添字の範囲内なら、宣言型が実装署名と両立しない場合は拒否する。
+    sample.store.funcs.items[1].type = .{ .params = &.{}, .results = &.{} };
+    sample.store.funcs.items[1].code = .{ .host = @intFromEnum(wasi.Fn.args_get) };
+    try testing.expectError(error.InvalidValType, validateEngine(alloc, &sample.store, &loaded));
 }
 
 test "validateEngine rejects values that violate declared storage and global types" {

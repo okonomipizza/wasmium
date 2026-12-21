@@ -580,7 +580,7 @@ pub fn simdDef(op: u32) ?*const SimdDef {
         for (simd_table) |d| {
             if (d.op > max_op) max_op = d.op;
         }
-        var idx: [max_op + 1]?usize = [_]?usize{null} ** (max_op + 1);
+        var idx: [max_op + 1]?usize = @as([max_op + 1]?usize, @splat(null));
         for (simd_table, 0..) |d, i| {
             if (idx[d.op] != null) @compileError("duplicate SIMD subopcode in simd_table");
             idx[d.op] = i;
