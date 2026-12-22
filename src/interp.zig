@@ -91,7 +91,36 @@ pub const Error = error{
     InvalidLabel,
     /// 例外がどの try_table にも捕捉されずルートまで伝播した（トラップ）。
     UncaughtException,
+    /// 実行ステップ数が上限（`RunLimits.max_steps`）を超えた。
+    StepLimitExceeded,
+    /// 実行期限（`RunLimits.deadline_ns` / 割り込みフラグ）に達した。
+    Interrupted,
+    /// 関数呼び出しの深さが上限（`RunLimits.max_call_depth`）を超えた。
+    CallDepthExceeded,
 } || std.mem.Allocator.Error || instr.Error;
+
+/// サンドボックス実行（Engine.invoke / run）1 回あたりのリソース制限。
+/// すべて null の場合は無制限（従来どおりの挙動）で、チェックのオーバー
+/// ヘッドは null 判定の分岐だけ。
+pub const RunLimits = struct {
+    /// 1 回の invoke（呼び出しスタック全体）で実行できる命令数の上限。
+    max_steps: ?u64 = null,
+    /// 実行期限（ns、`std.time.nanoTimestamp()` と比較）。経過すると
+    /// `error.Interrupted`。
+    deadline_ns: ?u64 = null,
+    /// ホストが別スレッド等で立てる割り込みフラグ。null なら無効。
+    interrupt: ?*std.atomic.Value(bool) = null,
+    /// 制御スタック（関数呼び出し + ブロック）の深さ上限。
+    max_call_depth: ?u32 = null,
+    /// 全メモリのバイト数合計の上限（インスタンス化と memory.grow に適用）。
+    /// `Engine.setLimits` が `Store.memory_cap` へ同期する。
+    max_memory_bytes: ?u64 = null,
+};
+
+/// `deadline_ns` の時計（ns）。ホスト (CLI / zatta) が std.Io の monotonic
+/// clock を注入する。null のまま `deadline_ns` を設定した場合は無効
+/// （`max_steps` / `interrupt` で制御する）。
+pub var clock_now_ns: ?*const fn () u64 = null;
 
 /// ホスト関数に渡す呼び出しコンテキスト。
 ///
@@ -167,6 +196,10 @@ pub const Interpreter = struct {
     modules: []const *const Module,
     instances: []const *const Instance,
     host_funcs: []const HostFunc,
+    /// 実行リソース制限（null の項目は無制限）。
+    limits: RunLimits = .{},
+    /// `limits.max_steps` の残り（invoke ごとに `max_steps` で初期化）。
+    steps_left: u64 = std.math.maxInt(u64),
 
     // 永続ランタイム状態（invoke ごとにリセットして再利用）
     stack: std.ArrayList(Value),
@@ -216,6 +249,7 @@ pub const Interpreter = struct {
         self.stack.clearRetainingCapacity();
         self.controls.clearRetainingCapacity();
         self.frames.clearRetainingCapacity();
+        self.steps_left = self.limits.max_steps orelse std.math.maxInt(u64);
         // ホスト関数をルートで呼ぶ場合、enterFunction はフレームを積まず
         // code/pc を書き換えない。前回の invoke（特にトラップ後）の
         // ダングリングな code/pc/locals を残さないよう、ここでリセットする。
@@ -233,6 +267,22 @@ pub const Interpreter = struct {
 
     fn run(self: *Interpreter, a: std.mem.Allocator) Error!void {
         while (true) {
+            // 実行予算・割り込みのチェック。無制限時は max_steps が null なので
+            // null 判定の分岐が 1 回増えるだけ。
+            if (self.limits.max_steps != null or self.limits.deadline_ns != null or self.limits.interrupt != null) {
+                if (self.limits.max_steps != null) {
+                    if (self.steps_left == 0) return error.StepLimitExceeded;
+                    self.steps_left -= 1;
+                }
+                if (self.limits.deadline_ns) |dl| {
+                    if (clock_now_ns) |now| {
+                        if (now() >= dl) return error.Interrupted;
+                    }
+                }
+                if (self.limits.interrupt) |flag| {
+                    if (flag.load(.acquire)) return error.Interrupted;
+                }
+            }
             if (self.pc >= self.code.len) return;
             const insn = self.code[self.pc];
             self.pc += 1;
@@ -972,6 +1022,9 @@ pub const Interpreter = struct {
     // ---- ヘルパー ----
 
     fn pushControl(self: *Interpreter, kind: @FieldType(Control, "kind"), bt: BlockType, cont_pc: usize, end_pc: usize, catches: []const instr.Catch) Error!void {
+        if (self.limits.max_call_depth) |max_depth| {
+            if (self.controls.items.len + 1 > max_depth) return error.CallDepthExceeded;
+        }
         const sig = try self.blockSignature(bt);
         try self.controls.append(self.alloc, .{
             .kind = kind,
@@ -1109,6 +1162,11 @@ pub const Interpreter = struct {
     }
 
     fn pushFrame(self: *Interpreter, code: []const Instruction, locals: []Value, inst: *const Instance, module_idx: u32, result_arity: usize) Error!void {
+        if (self.limits.max_call_depth) |max_depth| {
+            if (self.controls.items.len + 1 > max_depth or self.frames.items.len + 1 > max_depth) {
+                return error.CallDepthExceeded;
+            }
+        }
         const ret_pc = self.pc;
         const control_base = self.controls.items.len;
         try self.frames.append(self.alloc, .{
@@ -4352,6 +4410,74 @@ test "memory.size returns page count" {
     defer fx.deinit();
     const r = try fx.interp.invoke(0, &.{});
     try testing.expectEqual(Value{ .i32 = 1 }, r[0]);
+}
+
+test "RunLimits.max_steps stops an infinite loop" {
+    // loop (br 0) の無限ループ。
+    var fx = try makeMemFixture(&.{}, &.{}, &.{ 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    fx.interp.limits = .{ .max_steps = 100 };
+    try testing.expectError(error.StepLimitExceeded, fx.interp.invoke(0, &.{}));
+    // 予算は invoke ごとにリセットされる（呼び出し継続可能）。
+    try testing.expectError(error.StepLimitExceeded, fx.interp.invoke(0, &.{}));
+}
+
+test "RunLimits.max_steps allows a program within budget" {
+    // i32.const 7 を返すだけ（数命令）。
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x07, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    fx.interp.limits = .{ .max_steps = 10 };
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r[0]);
+    // 予算ちょうど 1 で足りるか: 命令は i32.const(1) + 暗黙 end(?)。
+    // ちょうど足りる上限では成功する。
+    fx.interp.limits = .{ .max_steps = 2 };
+    const r2 = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 7 }, r2[0]);
+}
+
+test "RunLimits.max_call_depth stops deep recursion" {
+    // 1 引数を取らず自分自身を再帰呼び出しする (func () (result ()))。
+    const body = [_]u8{ 0x10, 0x00 }; // call 0
+    const bytes = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+        0x01, 0x00, 0x0A, 0x06, 0x01, 0x04, 0x00, 0x10,
+        0x00, 0x0B,
+    };
+    var e2e = try setupModule(&bytes);
+    defer e2e.deinit();
+    e2e.interp.limits = .{ .max_call_depth = 8 };
+    try testing.expectError(error.CallDepthExceeded, e2e.interp.invoke(e2e.inst.funcs[0], &.{}));
+    _ = body;
+}
+
+test "RunLimits.interrupt stops execution when flag is set" {
+    var fx = try makeMemFixture(&.{}, &.{}, &.{ 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    var flag = std.atomic.Value(bool).init(true);
+    fx.interp.limits = .{ .interrupt = &flag };
+    try testing.expectError(error.Interrupted, fx.interp.invoke(0, &.{}));
+    flag.store(false, .release);
+    fx.interp.limits = .{ .max_steps = 50 };
+    try testing.expectError(error.StepLimitExceeded, fx.interp.invoke(0, &.{}));
+}
+
+test "Store.memory_cap limits memory.grow to -1" {
+    // 総量 2 ページ（128KiB）まで。1 ページのメモリに +2 ページ grow は失敗。
+    var fx = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x02, 0x40, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx.deinit();
+    fx.store.memory_cap = 2 * store.PAGE_SIZE;
+    const r = try fx.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = -1 }, r[0]);
+    try testing.expectEqual(@as(usize, store.PAGE_SIZE), fx.store.mem(fx.mem_addr).data.len);
+
+    // 1 ページ grow はちょうど上限に収まるので成功。
+    var fx2 = try makeMemFixture(&.{}, &.{.i32}, &.{ 0x41, 0x01, 0x40, 0x00, 0x0B }, .{ .limits = noMax }, &.{});
+    defer fx2.deinit();
+    fx2.store.memory_cap = 2 * store.PAGE_SIZE;
+    const r2 = try fx2.interp.invoke(0, &.{});
+    try testing.expectEqual(Value{ .i32 = 1 }, r2[0]);
 }
 
 test "memory.grow grows memory and returns old size" {

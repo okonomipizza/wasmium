@@ -166,6 +166,13 @@ pub const Store = struct {
     /// `deinit` で解放する。
     type_arena: std.heap.ArenaAllocator,
 
+    /// ホスト側の総メモリ上限（全メモリのバイト数合計）。null なら無制限
+    /// （wasm モジュール自身の `limits.max` のみ）。`allocateMem` と
+    /// `growMem` がこれを超える場合は失敗する（memory.grow は -1）。
+    memory_cap: ?u64 = null,
+
+    pub const MemoryLimitError = std.mem.Allocator.Error || error{MemoryLimitExceeded};
+
     pub fn init(alloc: std.mem.Allocator) Store {
         return .{
             .alloc = alloc,
@@ -230,10 +237,24 @@ pub const Store = struct {
         return @intCast(self.funcs.items.len - 1);
     }
 
+    /// 全メモリの現在の合計バイト数。
+    pub fn totalMemoryBytes(self: *const Store) u64 {
+        var total: u64 = 0;
+        for (self.mems.items) |m| total += m.data.len;
+        return total;
+    }
+
     /// メモリインスタンスを追加する。最小ページ数ぶんの
-    /// ゼロ初期化されたデータを確保する。
-    pub fn allocateMem(self: *Store, mem_type: MemType) std.mem.Allocator.Error!MemAddr {
+    /// ゼロ初期化されたデータを確保する。ホスト上限（`memory_cap`）を
+    /// 超える場合は `error.MemoryLimitExceeded`。
+    pub fn allocateMem(self: *Store, mem_type: MemType) MemoryLimitError!MemAddr {
         const min_bytes_u64 = std.math.mul(u64, mem_type.limits.min, PAGE_SIZE) catch return error.OutOfMemory;
+        if (self.memory_cap) |cap| {
+            const total = self.totalMemoryBytes();
+            if (total >= cap or min_bytes_u64 > cap - total) {
+                return error.MemoryLimitExceeded;
+            }
+        }
         const min_bytes: usize = @intCast(min_bytes_u64);
         const mem_data = try self.alloc.alloc(u8, min_bytes);
         @memset(mem_data, 0);
@@ -470,7 +491,8 @@ pub const Store = struct {
     }
 
     /// メモリを delta ページ分拡張し、成功すれば旧サイズ（ページ数）を返す。
-    /// 上限（max）超過時は null（memory.grow は -1 を返す）。拡張部分はゼロ初期化。
+    /// 上限（max）またはホスト側の総量上限（`memory_cap`）超過時は null
+    /// （memory.grow は -1 を返す）。拡張部分はゼロ初期化。
     pub fn growMem(self: *Store, addr: MemAddr, delta_pages: u64) std.mem.Allocator.Error!?u64 {
         const mi = &self.mems.items[addr];
         const old_pages: u64 = mi.data.len / PAGE_SIZE;
@@ -479,6 +501,11 @@ pub const Store = struct {
             if (new_pages > max) return null;
         }
         const new_byte_len = std.math.mul(u64, new_pages, PAGE_SIZE) catch return null;
+        if (self.memory_cap) |cap| {
+            if (new_byte_len > cap) return null;
+            const others = self.totalMemoryBytes() - mi.data.len;
+            if (new_byte_len > cap - others) return null;
+        }
         const new_data = try self.alloc.realloc(mi.data, new_byte_len);
         @memset(new_data[old_pages * PAGE_SIZE ..], 0);
         mi.data = new_data;
@@ -647,4 +674,21 @@ test "Store.deinit frees heap objects" {
     _ = try s.allocateArray(0, 2, &values);
     _ = try s.wrapExtern(.{ .i31 = 3 });
     s.deinit();
+}
+
+test "Store.memory_cap applies to allocateMem and growMem" {
+    const st_test = testing.allocator;
+    var s = Store.init(st_test);
+    defer s.deinit();
+    s.memory_cap = 2 * PAGE_SIZE;
+    const mt = MemType{ .limits = .{ .min = 1, .max = null } };
+    const m0 = try s.allocateMem(mt);
+    try testing.expectEqual(@as(u64, PAGE_SIZE), s.totalMemoryBytes());
+    // 1 ページ grow は上限ちょうどに収まる。
+    try testing.expectEqual(@as(?u64, 1), try s.growMem(m0, 1));
+    try testing.expectEqual(@as(u64, 2 * PAGE_SIZE), s.totalMemoryBytes());
+    // もう 1 ページの grow は上限超過で null（memory.grow は -1）。
+    try testing.expectEqual(@as(?u64, null), try s.growMem(m0, 1));
+    // 新しい 1 ページメモリの割当ても上限超過。
+    try testing.expectError(error.MemoryLimitExceeded, s.allocateMem(mt));
 }

@@ -45,6 +45,8 @@ pub const Error = error{
     DataOutOfBounds,
     /// データセグメントのオフセット式が適用先メモリのアドレス型と一致しない。
     DataOffsetTypeMismatch,
+    /// ホスト側のメモリ総量上限（Store.memory_cap）を超えた。
+    MemoryLimitExceeded,
 } || std.mem.Allocator.Error || reader.Error;
 
 /// 解決済みの外部値（インポート解決結果・エクスポートの指し先）。

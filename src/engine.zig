@@ -135,6 +135,9 @@ fn listFromOwnedBytes(alloc: std.mem.Allocator, bytes: []u8) std.ArrayList(u8) {
     return list;
 }
 
+/// 実行リソース制限（issue 0002）。`interp.RunLimits` の再エクスポート。
+pub const RunLimits = interp.RunLimits;
+
 pub const Engine = struct {
     alloc: std.mem.Allocator,
     store: Store,
@@ -148,6 +151,9 @@ pub const Engine = struct {
     host_funcs: std.ArrayList(interp.HostFunc),
     /// 登録済みのカスタムホストモジュール（登録順）。
     host_modules: std.ArrayList(HostModule),
+    /// 実行リソース制限（issue 0002）。`setLimits` で設定する。既定はすべて
+    /// null（無制限）。`max_memory_bytes` は `store.memory_cap` と同期する。
+    limits: RunLimits = .{},
     loaded: std.ArrayList(Loaded),
     /// `resumeFrom` で復元した args/environ を所有するアリーナ。
     /// `init` 経由の場合は空（args/environ は借用のまま）。
@@ -324,6 +330,17 @@ pub const Engine = struct {
             }
         }
         return null;
+    }
+
+    /// 実行リソース制限を設定する（issue 0002）。`invoke` / `run` の
+    /// 呼び出しごとに適用される。`max_steps` は 1 回の invoke あたりの命令
+    /// 実行予算で、呼び出しごとにリセットされる。`max_memory_bytes` は
+    /// 全メモリのバイト数合計の上限で、インスタンス化と `memory.grow` の
+    /// 両方に適用される（超過時は `error.MemoryLimitExceeded` /
+    /// `memory.grow` は -1）。制限を解除するには null の `RunLimits` を渡す。
+    pub fn setLimits(self: *Engine, limits: RunLimits) void {
+        self.limits = limits;
+        self.store.memory_cap = limits.max_memory_bytes;
     }
 
     /// 現在の実行時状態（Store + loaded + WasiCtx）を snapshot バイト列へ
@@ -524,6 +541,8 @@ pub const Engine = struct {
 
         var interpreter = Interpreter.init(self.alloc, &self.store, modules, instances, self.host_funcs.items);
         defer interpreter.deinit();
+        interpreter.limits = self.limits;
+        // max_memory_bytes は store.memory_cap としても保持している（setLimits）。
         const results = try interpreter.invoke(addr, args);
         // インタプリタのスタックは defer で解放されるため、結果を所有する
         // スライスへコピーして返す（そうしないとダングリングになる）。
@@ -1268,6 +1287,99 @@ test "engine rejects host func registration beyond registry limit" {
     // 追加の 1 個は上限超過で拒否される。
     try testing.expectError(error.TooManyHostFuncs, engine.addHostFunc("extra", funcs[0]));
     try testing.expectError(error.TooManyHostFuncs, engine.registerHostModule("extra", funcs[0..1]));
+}
+
+/// 無限ループ (loop br 0) を実行する _start だけを持つモジュール。
+fn buildLoopWasm(a: std.mem.Allocator) ![]u8 {
+    var b = Builder{ .a = a };
+    try b.list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // 型: ()->()
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.byte(0x60);
+        try s.uleb(0);
+        try s.uleb(0);
+        try b.byte(1);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // 関数: 1 個
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.uleb(0);
+        try b.byte(3);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // エクスポート: _start (func 0)
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str("_start");
+        try s.byte(0x00);
+        try s.uleb(0);
+        try b.byte(7);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // コード: loop; br 0; end; end
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        var body = Builder{ .a = a };
+        try body.uleb(0);
+        try body.byte(0x03); // loop
+        try body.byte(0x40); // void block type
+        try body.byte(0x0C); // br
+        try body.uleb(0);
+        try body.byte(0x0B); // end loop
+        try body.byte(0x0B); // end func
+        try s.uleb(body.list.items.len);
+        try s.list.appendSlice(a, body.list.items);
+        body.list.deinit(a);
+        try b.byte(10);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    return b.list.toOwnedSlice(a);
+}
+
+test "engine step limit stops infinite loop and engine stays usable" {
+    const a = testing.allocator;
+    const wasm = try buildLoopWasm(a);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    const module_idx = try engine.load(wasm);
+    // 制限なしだと無限ループになるが、max_steps で止まる。
+    engine.setLimits(.{ .max_steps = 1000 });
+    try testing.expectError(error.StepLimitExceeded, engine.run(module_idx));
+    // 停止後も Engine の状態は健全で snapshot を取れる（invoke が例外を
+    // 返してもスタック・フレームは次の invoke でリセットされる）。
+    const saved = try engine.snapshot(a);
+    defer a.free(saved);
+    try testing.expect(saved.len > 0);
+    // 予算は invoke ごとにリセットされる。
+    try testing.expectError(error.StepLimitExceeded, engine.invoke(module_idx, "_start", &.{}));
+}
+
+test "engine memory cap rejects module exceeding cap" {
+    const a = testing.allocator;
+    const wasm = try buildHelloWasm(a, false);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    // hello world は 1 ページ (64KiB) のメモリを宣言している。
+    engine.setLimits(.{ .max_memory_bytes = 1024 });
+    try testing.expectError(error.MemoryLimitExceeded, engine.load(wasm));
 }
 
 test "engine snapshot and resume rebinds custom host functions" {
