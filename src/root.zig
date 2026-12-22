@@ -13,6 +13,7 @@ pub const instance = @import("instance.zig");
 pub const wasi = @import("wasi.zig");
 pub const engine = @import("engine.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const validator = @import("validator.zig");
 
 /// This is a documentation comment to explain the `printAnotherMessage` function below.
 ///

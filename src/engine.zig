@@ -42,6 +42,7 @@ const interp = @import("interp.zig");
 const wasi = @import("wasi.zig");
 const value = @import("value.zig");
 const snap = @import("snapshot.zig");
+const validator = @import("validator.zig");
 
 const Store = store.Store;
 const Module = module.Module;
@@ -85,6 +86,8 @@ pub const Error = error{
     NoEntryPoint,
     /// 名前付きエクスポートが見つからない。
     UnknownExport,
+    /// モジュール検証（issue 0006）に失敗した（詳細は validator.Error）。
+    ValidationFailed,
 } || interp.Error || instance.Error || decoder.Error || snap.DeserializeError;
 
 /// `registerHostModule` / `addHostFunc` に渡すホスト関数 1 つ分の定義。
@@ -149,6 +152,14 @@ fn listFromOwnedBytes(alloc: std.mem.Allocator, bytes: []u8) std.ArrayList(u8) {
 
 /// 実行リソース制限（issue 0002）。`interp.RunLimits` の再エクスポート。
 pub const RunLimits = interp.RunLimits;
+
+/// `Engine.loadWithOptions` 用の読み込みオプション（issue 0006）。
+pub const LoadOptions = struct {
+    /// デコード後にモジュール検証（`validator.validateModule`）を行うか。
+    /// 既定は true（信頼できない wasm を想定）。不正な wasm をあえて
+    /// 読み込むテスト等では false にする。
+    validate: bool = true,
+};
 
 /// ホストが wasm へ配送するイベント 1 件（issue 0004）。
 /// 順次 invoke モデルのための単純なキュー要素。
@@ -469,7 +480,15 @@ pub const Engine = struct {
     /// モジュールインデックス。
     ///
     /// `bytes` は参照を保持しない（デコード時に arena へコピーする）。
+    /// 既定ではモジュール検証（issue 0006）を行い、不正なモジュールを
+    /// `error.ValidationFailed` で拒否する。検証を無効にしたい場合は
+    /// `loadWithOptions` に `.{ .validate = false }` を渡す。
     pub fn load(self: *Engine, bytes: []const u8) Error!u32 {
+        return self.loadWithOptions(bytes, .{});
+    }
+
+    /// `load` のオプション指定版（issue 0006）。
+    pub fn loadWithOptions(self: *Engine, bytes: []const u8, options: LoadOptions) Error!u32 {
         const module_idx: u32 = @intCast(self.loaded.items.len);
 
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -477,6 +496,11 @@ pub const Engine = struct {
 
         var d = decoder.Decoder.init(arena.allocator(), bytes);
         const m = try d.decode();
+        if (options.validate) {
+            var val = validator.Validator{ .alloc = self.alloc, .m = &m };
+            defer val.deinit();
+            val.validateModule() catch return error.ValidationFailed;
+        }
 
         // resolveImports が host 関数を Store へ追加するため、その失敗も
         // 含めて巻き戻せるよう事前長をここで控える。
@@ -2019,6 +2043,22 @@ test "engine rejects reentrant invoke from inside a host function" {
     try engine.queueEvent(idx, "on_event", &.{.{ .i32 = 1 }});
     try engine.drainEvents();
     try testing.expect(Reenter.saw_reentrant);
+}
+
+test "engine load validates modules and rejects type mismatch" {
+    const a = testing.allocator;
+    // ()->i32 の関数で i64.const を結果として返す（型不一致）。
+    const bad = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F, 0x03,
+        0x02, 0x01, 0x00,
+        0x0A, 0x06, 0x01, 0x04, 0x00, 0x42, 0x01, 0x0B, // i64.const 1; end
+    };
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    try testing.expectError(error.ValidationFailed, engine.load(&bad));
+    // validate=false では検証を飛ばして読み込める（既存挙動の互換）。
+    _ = try engine.loadWithOptions(&bad, .{ .validate = false });
 }
 
 test "engine snapshot and resume rebinds custom host functions" {
