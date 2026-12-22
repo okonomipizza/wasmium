@@ -187,6 +187,16 @@ pub const WasiCtx = struct {
     /// preopen / file が入る。エントリは `null` で閉じたことを表す。
     fds: std.ArrayList(?Fd) = .empty,
 
+    /// テスト・埋め込み用に差し替え可能な時計（issue 0007）。
+    /// null ならホストの実時刻を返す。`clock_time_get` / `clock_res_get` が使う。
+    now_ns: ?*const fn (clock_id: u32) u64 = null,
+    /// random_get のシードを固定したい場合の指定（issue 0007）。null なら
+    /// OS エントロピーで初期化する。
+    prng_seed: ?u64 = null,
+    /// PRNG が初期化済みか（初回 random_get で `prng_seed` または OS
+    /// エントロピーからシードする）。
+    prng_seeded: bool = false,
+
     pub fn init(alloc: std.mem.Allocator, args: []const []const u8, environ: []const []const u8) WasiCtx {
         var ctx = WasiCtx{
             .alloc = alloc,
@@ -446,28 +456,60 @@ fn environSizesGet(ctx: HostCtx, args: []const Value, results: []Value) Error!vo
     ok(results);
 }
 
+/// WASI の clockid 値（0=realtime, 1=monotonic, 2=process_cputime, 3=thread_cputime）。
+/// `clock_time_get` / `clock_res_get` 用の現在時刻（ns）を返す（issue 0007）。
+/// `WasiCtx.now_ns` が設定されていればそれを使い、なければホストの std.Io
+/// の実クロック（`Clock.real` / `Clock.awake` 等）を読む。
+fn currentClockNs(w: *WasiCtx, id: u32) ?u64 {
+    if (w.now_ns) |f| return f(id);
+    var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer t.deinit();
+    const io = t.io();
+    const clock_kind: std.Io.Clock = switch (id) {
+        0 => .real,
+        1 => .awake,
+        2 => .cpu_process,
+        3 => .cpu_thread,
+        else => return null,
+    };
+    const ts = clock_kind.now(io);
+    const ns = ts.nanoseconds;
+    if (ns < 0) return 0;
+    return @intCast(@as(u128, @intCast(ns)));
+}
+
 fn clockResGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
     const m = try mem(ctx);
+    const w = wasiCtx(ctx);
     const id: u32 = @bitCast(args[0].i32);
     const off = try ptrOff(args[1], m, 8);
-    switch (id) {
-        // TODO: 実クロックの分解能を返す（現状は固定 1ns）。
-        0, 1, 2, 3 => try writeU64(m, off, 1),
-        else => return errno(results, .inval),
-    }
+    if (id > 3) return errno(results, .inval);
+    const res: u64 = blk: {
+        if (w.now_ns != null) break :blk 1;
+        var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer t.deinit();
+        const io = t.io();
+        const clock_kind: std.Io.Clock = switch (id) {
+            0 => .real,
+            1 => .awake,
+            2 => .cpu_process,
+            3 => .cpu_thread,
+            else => unreachable,
+        };
+        const r = clock_kind.resolution(io) catch break :blk 1;
+        break :blk @intCast(@max(r.nanoseconds, 1));
+    };
+    try writeU64(m, off, res);
     ok(results);
 }
 
 fn clockTimeGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
     const m = try mem(ctx);
+    const w = wasiCtx(ctx);
     const id: u32 = @bitCast(args[0].i32);
     const off = try ptrOff(args[2], m, 8);
-    switch (id) {
-        // TODO: 実際の時刻（realtime = エポックからのナノ秒等）を返す。
-        // 現状は 0 を返す（hello world では clock を使わないため十分）。
-        0, 1, 2, 3 => try writeU64(m, off, 0),
-        else => return errno(results, .inval),
-    }
+    const now = currentClockNs(w, id) orelse return errno(results, .inval);
+    try writeU64(m, off, now);
     ok(results);
 }
 
@@ -1256,8 +1298,31 @@ fn randomGet(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
     const w = wasiCtx(ctx);
     const len: usize = @as(u32, @bitCast(args[1].i32));
     const off = try ptrOff(args[0], m, len);
+    if (!w.prng_seeded) {
+        seedPrng(w);
+    }
     w.prng.random().bytes(m[off..][0..len]);
     ok(results);
+}
+
+/// PRNG の初期シードを決める（issue 0007）。`prng_seed` が指定されていれば
+/// その値、そうでなければ OS エントロピー（`std.crypto.random`）を使う。
+fn seedPrng(w: *WasiCtx) void {
+    if (w.prng_seed) |seed| {
+        w.prng = std.Random.DefaultPrng.init(seed);
+    } else {
+        // OS エントロピー（0.16: std.crypto.random / 0.17: std.Io の random）。
+        var seed_bytes: [8]u8 = undefined;
+        if (@hasDecl(std.crypto, "random")) {
+            @field(std.crypto, "random").bytes(&seed_bytes);
+        } else {
+            var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+            defer t.deinit();
+            t.io().random(&seed_bytes);
+        }
+        w.prng = std.Random.DefaultPrng.init(@bitCast(seed_bytes));
+    }
+    w.prng_seeded = true;
 }
 
 fn schedYield(ctx: HostCtx, args: []const Value, results: []Value) Error!void {
@@ -1872,4 +1937,93 @@ test "read-only preopen rejects path_open for write and path_create_directory" {
     try testing.expectEqual(@as(i32, @intFromEnum(Errno.rofs)), results[0].i32);
     try pathCreateDirectory(f.ctx(), &.{ .{ .i32 = 3 }, p.ptr, p.len }, &results);
     try testing.expectEqual(@as(i32, @intFromEnum(Errno.rofs)), results[0].i32);
+}
+
+test "clock_time_get returns non-zero time and respects injected clock" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    // 実クロック: realtime(id 0) は非ゼロ。
+    try clockTimeGet(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i64 = 0 }, .{ .i32 = 16 } }, &results);
+    try testing.expectEqual(@as(i32, 0), results[0].i32);
+    try testing.expect(try readU64(&f.mem, 16) > 0);
+    // 注入クロック。
+    const Fake = struct {
+        fn now(id: u32) u64 {
+            return 1000 + id;
+        }
+    };
+    f.w.now_ns = Fake.now;
+    try clockTimeGet(f.ctx(), &.{ .{ .i32 = 1 }, .{ .i64 = 0 }, .{ .i32 = 24 } }, &results);
+    try testing.expectEqual(@as(u64, 1001), try readU64(&f.mem, 24));
+}
+
+test "clock_time_get rejects unknown clock id" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    // 注入クロックは id をそのまま返すので、実クロックパスで不正 id を確認。
+    try clockTimeGet(f.ctx(), &.{ .{ .i32 = 9 }, .{ .i64 = 0 }, .{ .i32 = 24 } }, &results);
+    try testing.expectEqual(@as(i32, @intFromEnum(Errno.inval)), results[0].i32);
+}
+
+test "random_get returns different bytes on each call and supports fixed seed" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    var results: [1]Value = undefined;
+    try randomGet(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 32 } }, &results);
+    const first = f.mem[0..32].*;
+    try randomGet(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 32 } }, &results);
+    try testing.expect(!std.mem.eql(u8, &first, f.mem[0..32]));
+    // 固定シードは決定的。
+    var g = TestFixture.init();
+    defer g.deinit();
+    g.w.prng_seed = 12345;
+    try randomGet(g.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 32 } }, &results);
+    const a = g.mem[0..32].*;
+    var h = TestFixture.init();
+    defer h.deinit();
+    h.w.prng_seed = 12345;
+    try randomGet(h.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 32 } }, &results);
+    try testing.expect(std.mem.eql(u8, &a, h.mem[0..32]));
+}
+
+test "fd_read(0) returns stdin data set by host and EOF after" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    try f.w.setStdin("hello stdin");
+    var results: [1]Value = undefined;
+    // iov at 0: buf=16 len=5
+    try writeU32(&f.mem, 0, 16);
+    try writeU32(&f.mem, 4, 5);
+    try fdRead(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 0 }, .{ .i32 = 1 }, .{ .i32 = 8 } }, &results);
+    try testing.expectEqual(@as(i32, 0), results[0].i32);
+    try testing.expectEqual(@as(u32, 5), try readU32(&f.mem, 8));
+    try testing.expectEqualStrings("hello", f.mem[16..21]);
+    // 残りを読む
+    try writeU32(&f.mem, 0, 32);
+    try writeU32(&f.mem, 4, 100);
+    try fdRead(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 0 }, .{ .i32 = 1 }, .{ .i32 = 8 } }, &results);
+    try testing.expectEqual(@as(u32, 6), try readU32(&f.mem, 8));
+    try testing.expectEqualStrings(" stdin", f.mem[32..38]);
+    // EOF
+    try fdRead(f.ctx(), &.{ .{ .i32 = 0 }, .{ .i32 = 0 }, .{ .i32 = 1 }, .{ .i32 = 8 } }, &results);
+    try testing.expectEqual(@as(u32, 0), try readU32(&f.mem, 8));
+}
+
+test "fd_fdstat_get reports filetype and rights per fd kind" {
+    var f = TestFixture.init();
+    defer f.deinit();
+    try f.w.setPreopens(&.{.{ .host_path = "/nonexistent", .guest_path = "/ro", .read_only = true }});
+    var results: [1]Value = undefined;
+    // stdout: character device
+    try fdFdstatGet(f.ctx(), &.{ .{ .i32 = 1 }, .{ .i32 = 0 } }, &results);
+    try testing.expectEqual(@as(u8, filetype_character_device), f.mem[0]);
+    // preopen fd 3: directory, read_only -> read rights
+    try fdFdstatGet(f.ctx(), &.{ .{ .i32 = 3 }, .{ .i32 = 0 } }, &results);
+    try testing.expectEqual(@as(u8, filetype_directory), f.mem[0]);
+    try testing.expectEqual(wasi_rights.read_only_dir, try readU64(&f.mem, 8));
+    // unknown fd
+    try fdFdstatGet(f.ctx(), &.{ .{ .i32 = 99 }, .{ .i32 = 0 } }, &results);
+    try testing.expectEqual(@as(i32, @intFromEnum(Errno.badf)), results[0].i32);
 }

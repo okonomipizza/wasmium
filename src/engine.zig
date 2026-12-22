@@ -388,6 +388,25 @@ pub const Engine = struct {
         try self.wasi_ctx.setStdin(data);
     }
 
+    /// WASI の時計を差し替える（issue 0007）。`now_ns` は clockid を受け取り
+    /// 現在時刻（ns）を返すホスト関数。null で実時刻に戻す。テストの
+    /// 決定性や、zatta 側の仮想時刻に使う。
+    pub fn setClock(self: *Engine, now_ns: ?*const fn (clock_id: u32) u64) void {
+        self.wasi_ctx.now_ns = now_ns;
+    }
+
+    /// `random_get` の PRNG を固定シードにする（issue 0007）。null で OS
+    /// エントロピー（初回 random_get 時にシード）に戻す。
+    pub fn setRandomSeed(self: *Engine, seed: ?u64) void {
+        self.wasi_ctx.prng_seed = seed;
+        if (seed) |s| {
+            self.wasi_ctx.prng = std.Random.DefaultPrng.init(s);
+            self.wasi_ctx.prng_seeded = true;
+        } else {
+            self.wasi_ctx.prng_seeded = false;
+        }
+    }
+
     /// 実行リソース制限を設定する（issue 0002）。`invoke` / `run` の
     /// 呼び出しごとに適用される。`max_steps` は 1 回の invoke あたりの命令
     /// 実行予算で、呼び出しごとにリセットされる。`max_memory_bytes` は
