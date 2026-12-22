@@ -16,6 +16,18 @@
 //!   `resumeFrom()` →（カスタム分があれば同じ順序で）`registerHostModule()`
 //!   の順に行い、実行時に関数ポインタと userdata が再バインドされる。
 //!
+//! ホスト→wasm のイベントと再入（issue 0004）:
+//! wasmium は非再入モデルを取る。
+//! - 1 回の `invoke` / `run` の実行中（ホスト関数の中を含む）に、同じ
+//!   Engine をもう一度 `invoke` / `invokeFunc` すると `error.ReentrantInvoke`
+//!   を返す（外側のスタックと共有 Store を壊さないため）。
+//! - ホスト関数からイベントを配送したい場合は `queueEvent()` で積み、
+//!   invoke が返った後に `drainEvents()` で順次 wasm のエクスポートを呼ぶ。
+//! - wasm 側は「ホスト関数を呼んで待つ」同期モデルと、「`poll_event()` 等で
+//!   キューから取り出す」協調モデルのどちらでも書ける。ホスト関数の
+//!   エラーは trap（`Error` を返す）か、戻り値でステータスを返す設計を
+//!   選べる（zatta は後者）。
+//!
 //! メモリ所有の分担:
 //! - `store`: 関数・メモリ・グローバル・テーブルの本体を所有する。
 //! - `loaded[].arena`: 各モジュールのデコード結果（Module の各スライス）を所有する。
@@ -138,6 +150,14 @@ fn listFromOwnedBytes(alloc: std.mem.Allocator, bytes: []u8) std.ArrayList(u8) {
 /// 実行リソース制限（issue 0002）。`interp.RunLimits` の再エクスポート。
 pub const RunLimits = interp.RunLimits;
 
+/// ホストが wasm へ配送するイベント 1 件（issue 0004）。
+/// 順次 invoke モデルのための単純なキュー要素。
+pub const QueuedEvent = struct {
+    module_idx: u32,
+    export_name: []const u8,
+    args: []Value,
+};
+
 pub const Engine = struct {
     alloc: std.mem.Allocator,
     store: Store,
@@ -154,6 +174,13 @@ pub const Engine = struct {
     /// 実行リソース制限（issue 0002）。`setLimits` で設定する。既定はすべて
     /// null（無制限）。`max_memory_bytes` は `store.memory_cap` と同期する。
     limits: RunLimits = .{},
+    /// 非再入ガード（issue 0004）。invoke/run の実行中に、ホスト関数の中から
+    /// 同じ Engine を再入して invoke すると `error.ReentrantInvoke` を返す。
+    in_invoke: bool = false,
+    /// イベントキュー（issue 0004）。ホスト関数は実行中に
+    /// `queueEvent()` でイベントを積み、invoke が返った後に
+    /// `drainEvents()` で順次 wasm のエクスポートを呼ぶ。
+    events: std.ArrayList(QueuedEvent) = .empty,
     loaded: std.ArrayList(Loaded),
     /// `resumeFrom` で復元した args/environ を所有するアリーナ。
     /// `init` 経由の場合は空（args/environ は借用のまま）。
@@ -193,6 +220,11 @@ pub const Engine = struct {
         }
         self.host_modules.deinit(self.alloc);
         self.host_funcs.deinit(self.alloc);
+        for (self.events.items) |ev| {
+            self.alloc.free(ev.export_name);
+            self.alloc.free(ev.args);
+        }
+        self.events.deinit(self.alloc);
         self.store.deinit();
         self.wasi_ctx.deinit();
         self.alloc.destroy(self.wasi_ctx);
@@ -568,6 +600,13 @@ pub const Engine = struct {
     /// 戻り値は `self.alloc` が所有するスライスで、呼び出し側が
     /// `self.alloc.free` で解放する。
     pub fn invokeFunc(self: *Engine, addr: store.FuncAddr, args: []const Value) Error![]Value {
+        // 非再入ガード（issue 0004）: 実行中に再入すると、外側の Interpreter の
+        // スタックと共有 Store が壊れる。イベントは `queueEvent` で積み、
+        // invoke が返った後に `drainEvents` で配送する。
+        if (self.in_invoke) return error.ReentrantInvoke;
+        self.in_invoke = true;
+        defer self.in_invoke = false;
+
         const modules = try self.alloc.alloc(*const Module, self.loaded.items.len);
         defer self.alloc.free(modules);
         for (self.loaded.items, 0..) |*l, i| modules[i] = &l.module;
@@ -610,6 +649,36 @@ pub const Engine = struct {
         // _start が proc_exit を呼ばずに正常 return した場合は終了コード 0。
         // wasi-libc は main が 0 を返すと _start がそのまま return する（exit.c）。
         self.wasi_ctx.exit_code = 0;
+    }
+
+    /// イベントをキューに積む（issue 0004）。実行中（ホスト関数の中）でも
+    /// 呼べる。引数とエクスポート名はコピーして所有する。配送は
+    /// `drainEvents()` が invoke の外で順次行う。
+    pub fn queueEvent(self: *Engine, module_idx: u32, export_name: []const u8, args: []const Value) std.mem.Allocator.Error!void {
+        const name_copy = try self.alloc.dupe(u8, export_name);
+        errdefer self.alloc.free(name_copy);
+        const args_copy = try self.alloc.dupe(Value, args);
+        errdefer self.alloc.free(args_copy);
+        try self.events.append(self.alloc, .{ .module_idx = module_idx, .export_name = name_copy, .args = args_copy });
+    }
+
+    /// キューに積まれたイベントを順に wasm へ配送する（issue 0004）。
+    /// 各イベントは通常の `invoke` と同じ非再入モデルで実行され、呼び出し
+    /// ごとに `max_steps` などの制限がリセットされる。実行中に新しく積まれた
+    /// イベントも末尾に追加されて順に処理される。最初のエラーで停止し、
+    /// 未処理のイベントはキューに残る。
+    pub fn drainEvents(self: *Engine) Error!void {
+        var i: usize = 0;
+        while (i < self.events.items.len) : (i += 1) {
+            const ev = self.events.items[i];
+            const result = try self.invoke(ev.module_idx, ev.export_name, ev.args);
+            self.alloc.free(result);
+        }
+        for (self.events.items) |ev| {
+            self.alloc.free(ev.export_name);
+            self.alloc.free(ev.args);
+        }
+        self.events.clearRetainingCapacity();
     }
 
     /// 標準出力バッファ（ホスト関数 fd_write が書き込む）。
@@ -1776,6 +1845,180 @@ test "engine wasi preopen: read-only preopen blocks file creation" {
     try testing.expectEqual(@as(i32, 0), r[0].i32);
     // ファイルは作られていない。
     try testing.expectError(error.FileNotFound, readTestHostFile(a, tmp.path, "hello.txt"));
+}
+
+/// () -> i32 をインポートし、呼ばれた回数を返すエクスポート `count` を持つ
+/// テスト用モジュール。host 関数 `zatta.on_hit` が呼ばれるたびに userdata の
+/// カウンタを加算する。
+fn buildEventCounterWasm(a: std.mem.Allocator) ![]u8 {
+    var b = Builder{ .a = a };
+    try b.list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // 型: type0 = ()->() (import), type1 = ()->i32 (count), type2 = (i32)->() (on_event)
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(3);
+        try s.byte(0x60);
+        try s.uleb(0);
+        try s.uleb(0);
+        try s.byte(0x60);
+        try s.uleb(0);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try s.byte(0x60);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try s.uleb(0);
+        try b.byte(1);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // インポート: zatta.on_hit : type0
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str("zatta");
+        try s.str("on_hit");
+        try s.byte(0x00);
+        try s.uleb(0);
+        try b.byte(2);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // 関数: 2 個（count: type1, on_event: type2）
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(2);
+        try s.uleb(1);
+        try s.uleb(2);
+        try b.byte(3);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // グローバル: counter i32 mutable 0
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try s.byte(0x01);
+        try s.byte(0x41);
+        try s.uleb(0);
+        try s.byte(0x0b);
+        try b.byte(6);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // エクスポート: count -> func 1, on_event -> func 2
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(2);
+        try s.str("count");
+        try s.byte(0x00);
+        try s.uleb(1);
+        try s.str("on_event");
+        try s.byte(0x00);
+        try s.uleb(2);
+        try b.byte(7);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // コード
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(2);
+        // count: global.get 0; end
+        {
+            var body = Builder{ .a = a };
+            try body.uleb(0);
+            try body.byte(0x23);
+            try body.uleb(0);
+            try body.byte(0x0b);
+            try s.uleb(body.list.items.len);
+            try s.list.appendSlice(a, body.list.items);
+            body.list.deinit(a);
+        }
+        // on_event(arg): call on_hit; global.set counter = counter + 1
+        {
+            var body = Builder{ .a = a };
+            try body.uleb(0);
+            try body.byte(0x10);
+            try body.uleb(0); // call on_hit
+            try body.byte(0x23);
+            try body.uleb(0);
+            try body.byte(0x41);
+            try body.uleb(1);
+            try body.byte(0x6a);
+            try body.byte(0x24);
+            try body.uleb(0);
+            try body.byte(0x0b);
+            try s.uleb(body.list.items.len);
+            try s.list.appendSlice(a, body.list.items);
+            body.list.deinit(a);
+        }
+        try b.byte(10);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    return b.list.toOwnedSlice(a);
+}
+
+fn hostHit(_: interp.HostCtx, _: []const Value, _: []Value) interp.Error!void {}
+
+test "engine sequential event model: queueEvent and drainEvents deliver after invoke" {
+    const a = testing.allocator;
+    const wasm = try buildEventCounterWasm(a);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    try engine.registerHostModule("zatta", &.{
+        .{ .name = "on_hit", .type = .{ .params = &.{}, .results = &.{} }, .func = hostHit },
+    });
+    const idx = try engine.load(wasm);
+
+    // ホストはイベントをキューに積み、invoke が返った後に配送する。
+    try engine.queueEvent(idx, "on_event", &.{.{ .i32 = 1 }});
+    try engine.queueEvent(idx, "on_event", &.{.{ .i32 = 2 }});
+    try engine.drainEvents();
+    const r = try engine.invoke(idx, "count", &.{});
+    defer engine.alloc.free(r);
+    try testing.expectEqual(@as(i32, 2), r[0].i32);
+}
+
+test "engine rejects reentrant invoke from inside a host function" {
+    const a = testing.allocator;
+    const wasm = try buildEventCounterWasm(a);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    const Reenter = struct {
+        var g: ?*Engine = null;
+        var saw_reentrant: bool = false;
+        fn onHit(_: interp.HostCtx, _: []const Value, _: []Value) interp.Error!void {
+            // 実行中に同じ Engine を再入 invoke すると ReentrantInvoke。
+            if (g) |e| {
+                if (e.invoke(0, "count", &.{})) |_| {
+                    // ここに来たら再入が拒否されなかった（バグ）。
+                } else |err| {
+                    if (err == error.ReentrantInvoke) saw_reentrant = true;
+                }
+            }
+        }
+    };
+    Reenter.g = &engine;
+    try engine.registerHostModule("zatta", &.{
+        .{ .name = "on_hit", .type = .{ .params = &.{}, .results = &.{} }, .func = Reenter.onHit },
+    });
+    const idx = try engine.load(wasm);
+    try engine.queueEvent(idx, "on_event", &.{.{ .i32 = 1 }});
+    try engine.drainEvents();
+    try testing.expect(Reenter.saw_reentrant);
 }
 
 test "engine snapshot and resume rebinds custom host functions" {

@@ -97,6 +97,10 @@ pub const Error = error{
     Interrupted,
     /// 関数呼び出しの深さが上限（`RunLimits.max_call_depth`）を超えた。
     CallDepthExceeded,
+    /// 実行中（ホスト関数の中など）に同じ Interpreter へ再入して invoke した。
+    /// wasmium は非再入モデル: イベントは invoke が返った後に順次 invoke する
+    /// か、ホスト関数内からはキューに積んで return 後に配送すること。
+    ReentrantInvoke,
 } || std.mem.Allocator.Error || instr.Error;
 
 /// サンドボックス実行（Engine.invoke / run）1 回あたりのリソース制限。
@@ -200,6 +204,9 @@ pub const Interpreter = struct {
     limits: RunLimits = .{},
     /// `limits.max_steps` の残り（invoke ごとに `max_steps` で初期化）。
     steps_left: u64 = std.math.maxInt(u64),
+    /// 現在 invoke の実行中か（非再入ガード。ホスト関数の中から同じ
+    /// Interpreter を再入 invoke すると error.ReentrantInvoke）。
+    in_invoke: bool = false,
 
     // 永続ランタイム状態（invoke ごとにリセットして再利用）
     stack: std.ArrayList(Value),
@@ -242,6 +249,11 @@ pub const Interpreter = struct {
     /// 関数を実行し、戻り値（値スタック上のスライス）を返す。
     /// 戻り値は次の invoke まで有効。
     pub fn invoke(self: *Interpreter, func_addr: FuncAddr, args: []const Value) Error![]Value {
+        // 非再入ガード: 実行中に再入すると stack/controls/frames を破壊する。
+        if (self.in_invoke) return error.ReentrantInvoke;
+        self.in_invoke = true;
+        defer self.in_invoke = false;
+
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
