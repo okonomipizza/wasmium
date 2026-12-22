@@ -88,6 +88,8 @@ pub const Error = error{
     UnknownExport,
     /// モジュール検証（issue 0006）に失敗した（詳細は validator.Error）。
     ValidationFailed,
+    /// issue 0008: resume 時に `Code.host` の型が登録済み FuncType と両立しない。
+    InvalidHostImport,
 } || interp.Error || instance.Error || decoder.Error || snap.DeserializeError;
 
 /// `registerHostModule` / `addHostFunc` に渡すホスト関数 1 つ分の定義。
@@ -153,6 +155,19 @@ fn listFromOwnedBytes(alloc: std.mem.Allocator, bytes: []u8) std.ArrayList(u8) {
 /// 実行リソース制限（issue 0002）。`interp.RunLimits` の再エクスポート。
 pub const RunLimits = interp.RunLimits;
 
+/// `Engine.resumeFromWith` 用のオプション（issue 0008）。
+pub const ResumeOptions = struct {
+    /// 再登録するカスタムホストモジュール（snapshot 時の registerHostModule と
+    /// 同じ順序）。Code.host の添字は「WASI 分 + 登録順」で安定している。
+    host_modules: []const HostModuleSpec = &.{},
+};
+
+/// resume 時に再登録するホストモジュール 1 つ分の指定。
+pub const HostModuleSpec = struct {
+    name: []const u8,
+    funcs: []const HostFunc,
+};
+
 /// `Engine.loadWithOptions` 用の読み込みオプション（issue 0006）。
 pub const LoadOptions = struct {
     /// デコード後にモジュール検証（`validator.validateModule`）を行うか。
@@ -196,6 +211,8 @@ pub const Engine = struct {
     /// `resumeFrom` で復元した args/environ を所有するアリーナ。
     /// `init` 経由の場合は空（args/environ は借用のまま）。
     resume_arena: std.heap.ArenaAllocator,
+    /// issue 0008: snapshot のヘッダに埋め込まれたホスト extra（Engine 所有）。
+    extra_bytes: []u8 = &.{},
 
     pub fn init(alloc: std.mem.Allocator, args: []const []const u8, environ: []const []const u8) std.mem.Allocator.Error!Engine {
         const ctx = try alloc.create(wasi.WasiCtx);
@@ -203,7 +220,6 @@ pub const Engine = struct {
         ctx.* = wasi.WasiCtx.init(alloc, args, environ);
 
         var funcs: std.ArrayList(interp.HostFunc) = .empty;
-        errdefer funcs.deinit(alloc);
         const wasi_funcs = wasi.hostFuncs(ctx);
         try funcs.ensureTotalCapacity(alloc, max_host_funcs);
         funcs.appendSliceAssumeCapacity(&wasi_funcs);
@@ -240,6 +256,7 @@ pub const Engine = struct {
         self.wasi_ctx.deinit();
         self.alloc.destroy(self.wasi_ctx);
         self.resume_arena.deinit();
+        if (self.extra_bytes.len != 0) self.alloc.free(self.extra_bytes);
     }
 
     /// カスタムホストモジュールを登録し、その wasm の `(import "<name>" "<fn>")`
@@ -428,6 +445,19 @@ pub const Engine = struct {
         return snap.serializeEngine(alloc, &self.store, self.loaded.items, self.wasi_ctx);
     }
 
+    /// issue 0008: ホスト任意のバイト列 `extra`（zatta の権限/エージェント状態の
+    /// シリアライズ等）をヘッダに埋め込んで snapshot を取る。`resumeFromWith`
+    /// の `options.extra` ではなく Engine の `extra()` で取り出せる。
+    pub fn snapshotWith(self: *const Engine, alloc: std.mem.Allocator, host_extra: []const u8) snap.SerializeError![]u8 {
+        return snap.serializeEngineWithExtra(alloc, &self.store, self.loaded.items, self.wasi_ctx, host_extra);
+    }
+
+    /// `resumeFrom` / `resumeFromWith` で復元された snapshot のホスト extra。
+    /// Engine が所有する。snapshot に extra が無ければ空スライス。
+    pub fn extra(self: *const Engine) []const u8 {
+        return self.extra_bytes;
+    }
+
     /// snapshot バイト列から新しい Engine を復元する。`run` / `invoke` を
     /// そのまま続行できる（グローバル・メモリ・stdout/stderr・exit_code・
     /// args/environ が保存される）。
@@ -438,11 +468,21 @@ pub const Engine = struct {
     /// 足りないと実行時に `error.InvalidHostFuncIndex`、型が異なると
     /// 未定義動作になるため、ホスト側で一致を保証すること。
     pub fn resumeFrom(alloc: std.mem.Allocator, bytes: []const u8) Error!Engine {
+        return resumeFromWith(alloc, bytes, .{});
+    }
+
+    /// issue 0008: カスタムホストモジュールを再登録しつつ snapshot から復元する。
+    /// `options.host_modules` は snapshot 時の `registerHostModule` と同じ順序で
+    /// 渡す。復元後に各 `Code.host` の型が登録済み `FuncType` と両立するか
+    /// 検証し、不一致なら `error.InvalidHostImport` で拒否する。
+    pub fn resumeFromWith(alloc: std.mem.Allocator, bytes: []const u8, options: ResumeOptions) Error!Engine {
         var data = try snap.deserializeEngine(alloc, bytes);
-        errdefer data.deinit();
+        var data_owned_by_engine = false;
+        errdefer if (!data_owned_by_engine) data.deinit();
 
         const ctx = try alloc.create(wasi.WasiCtx);
-        errdefer alloc.destroy(ctx);
+        var ctx_owned = false;
+        errdefer if (!ctx_owned) alloc.destroy(ctx);
         ctx.* = .{
             .alloc = alloc,
             .args = data.args,
@@ -478,12 +518,15 @@ pub const Engine = struct {
         data.fds = &.{};
 
         var funcs: std.ArrayList(interp.HostFunc) = .empty;
-        errdefer funcs.deinit(alloc);
         const wasi_funcs = wasi.hostFuncs(ctx);
         try funcs.ensureTotalCapacity(alloc, max_host_funcs);
         funcs.appendSliceAssumeCapacity(&wasi_funcs);
 
-        return .{
+        const extra_bytes = data.extra;
+        data.extra = &.{};
+        const wasi_count: u32 = @intCast(wasi.hostFuncs(ctx).len);
+
+        var engine = Engine{
             .alloc = alloc,
             .store = data.store,
             .wasi_ctx = ctx,
@@ -491,7 +534,35 @@ pub const Engine = struct {
             .host_modules = .empty,
             .loaded = data.loaded,
             .resume_arena = data.resume_arena,
+            .extra_bytes = extra_bytes,
         };
+        ctx_owned = true;
+        data_owned_by_engine = true;
+        errdefer engine.deinit();
+
+        // issue 0008: カスタムホストモジュールを再登録する。
+        for (options.host_modules) |hm| {
+            engine.registerHostModule(hm.name, hm.funcs) catch |err| return err;
+        }
+        // issue 0008: Code.host の型が登録済み FuncType と両立するか検証する
+        // （実行前の型整合チェック）。`host_modules` を渡さない `resumeFrom`
+        // の場合は従来の「resume 後に registerHostModule する」流れを許すため
+        // スキップする（登録しないまま実行すると InvalidHostFuncIndex）。
+        if (options.host_modules.len != 0) {
+            for (engine.store.funcs.items) |f| {
+                switch (f.code) {
+                    .host => |h| {
+                        if (h < wasi_count) continue;
+                        if (h >= engine.host_funcs.items.len) return error.InvalidHostFuncIndex;
+                        if (!hostDeclaredTypeCompatible(engine.host_funcs.items[h].type, f.type)) {
+                            return error.InvalidHostImport;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        return engine;
     }
 
     /// モジュールをデコードし、WASI および登録済みカスタムホストモジュールの
@@ -2078,6 +2149,92 @@ test "engine load validates modules and rejects type mismatch" {
     try testing.expectError(error.ValidationFailed, engine.load(&bad));
     // validate=false では検証を飛ばして読み込める（既存挙動の互換）。
     _ = try engine.loadWithOptions(&bad, .{ .validate = false });
+}
+
+test "engine snapshotWith extra round-trips and resumeFromWith re-registers host modules" {
+    const a = testing.allocator;
+    const wasm = try buildCounterWithHostCallWasm(a);
+    defer a.free(wasm);
+
+    var calls: i32 = 0;
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    try engine.registerHostModule("zatta", &.{
+        .{ .name = "tick", .type = .{ .params = &.{}, .results = &.{} }, .userdata = &calls, .func = hostTick },
+    });
+    const idx = try engine.load(wasm);
+    const r1 = try engine.invoke(idx, "bump", &.{});
+    defer engine.alloc.free(r1);
+    try testing.expectEqual(@as(i32, 1), r1[0].i32);
+
+    // ホスト状態（zatta の権限等を想定）を extra として埋め込む。
+    const extra = "{\"agent\":42}";
+    const saved = try engine.snapshotWith(a, extra);
+    defer a.free(saved);
+
+    var calls2: i32 = 10;
+    var e2 = try Engine.resumeFromWith(a, saved, .{ .host_modules = &.{
+        .{ .name = "zatta", .funcs = &.{
+            .{ .name = "tick", .type = .{ .params = &.{}, .results = &.{} }, .userdata = &calls2, .func = hostTick },
+        } },
+    } });
+    defer e2.deinit();
+    // extra が取り出せる。
+    try testing.expectEqualStrings(extra, e2.extra());
+    // ホスト関数が再バインドされ呼べる。
+    const r2 = try e2.invoke(idx, "bump", &.{});
+    defer e2.alloc.free(r2);
+    try testing.expectEqual(@as(i32, 2), r2[0].i32);
+    try testing.expectEqual(@as(i32, 11), calls2);
+}
+
+test "engine resumeFromWith rejects host function type mismatch" {
+    const a = testing.allocator;
+    const wasm = try buildCounterWithHostCallWasm(a);
+    defer a.free(wasm);
+
+    var calls: i32 = 0;
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    try engine.registerHostModule("zatta", &.{
+        .{ .name = "tick", .type = .{ .params = &.{}, .results = &.{} }, .userdata = &calls, .func = hostTick },
+    });
+    const idx = try engine.load(wasm);
+    const r1 = try engine.invoke(idx, "bump", &.{});
+    defer engine.alloc.free(r1);
+    const saved = try engine.snapshot(a);
+    defer a.free(saved);
+
+    // 同じ順序で登録するが型が違う（i32 引数付き）と拒否される。
+    var e2 = Engine.resumeFromWith(a, saved, .{ .host_modules = &.{
+        .{ .name = "zatta", .funcs = &.{
+            .{ .name = "tick", .type = .{ .params = &.{.i32}, .results = &.{} }, .userdata = &calls, .func = hostNoop },
+        } },
+    } });
+    try testing.expectError(error.InvalidHostImport, e2);
+    if (e2) |*e| e.deinit() else |_| {}
+}
+
+test "engine resumeFrom rejects snapshot with mismatched engine version" {
+    const a = testing.allocator;
+    const wasm = try buildHelloWasm(a, false);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    _ = try engine.load(wasm);
+    const saved = try engine.snapshot(a);
+    defer a.free(saved);
+
+    // コピーして engine_version セクションを書き換える（同じ長さで "9.9.9"）。
+    const mut = try a.dupe(u8, saved);
+    defer a.free(mut);
+    const cur = snap.engine_version;
+    if (std.mem.indexOf(u8, mut, cur)) |pos| {
+        // ヘッダの engine_version データ部を破壊する（長さは同じ）。
+        mut[pos] = '9';
+    }
+    try testing.expectError(error.EngineVersionMismatch, Engine.resumeFrom(a, mut));
 }
 
 test "engine snapshot and resume rebinds custom host functions" {

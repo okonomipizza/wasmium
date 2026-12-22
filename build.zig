@@ -28,6 +28,12 @@ pub fn build(b: *std.Build) void {
     // to our consumers. We must give it a name because a Zig package can expose
     // multiple modules and consumers will need to be able to specify which
     // module they want to access.
+    // issue 0008: build.zig.zon の `.version` を snapshot の engine_version に
+    // 自動同期するため、ビルドオプションとしてモジュールへ渡す。
+    const build_zon = @import("build.zig.zon");
+    const pkg_opts = b.addOptions();
+    pkg_opts.addOption([]const u8, "version", build_zon.version);
+
     const mod = b.addModule("wasmium", .{
         // The root source file is the "entry point" of this module. Users of
         // this module will only be able to access public declarations contained
@@ -39,6 +45,9 @@ pub fn build(b: *std.Build) void {
         // Later on we'll use this module as the root module of a test executable
         // which requires us to specify a target.
         .target = target,
+        .imports = &.{
+            .{ .name = "wasmium_build_options", .module = pkg_opts.createModule() },
+        },
     });
 
     // Here we define an executable. An executable needs to have a root module
@@ -208,6 +217,9 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/snapshot.zig"),
             .target = target,
+            .imports = &.{
+                .{ .name = "wasmium_build_options", .module = pkg_opts.createModule() },
+            },
         }),
     });
     const run_snapshot_tests = b.addRunArtifact(snapshot_tests);

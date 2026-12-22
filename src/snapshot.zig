@@ -14,8 +14,13 @@ const Module = module.Module;
 const Instance = instance.Instance;
 
 /// このエンジンバージョンを表す semver 文字列。snapshot ヘッダに埋め込む。
-/// `build.zig.zon` の `.version` と手動で同期する（現段階では注入しない）。
-pub const engine_version: []const u8 = "0.0.0";
+/// `build.zig` が `build.zig.zon` の `.version` から自動注射する
+/// （`wasmium_build_options.version`）。オプションが無い環境（直接
+/// `zig test` 等）では "0.0.0" にフォールバックする。
+pub const engine_version: []const u8 = if (@hasDecl(@import("wasmium_build_options"), "version"))
+    @import("wasmium_build_options").version
+else
+    "0.0.0";
 
 /// snapshot の識別マジック（4 バイト）。
 pub const magic: []const u8 = "wsmp";
@@ -36,10 +41,41 @@ pub const magic: []const u8 = "wsmp";
 ///         `error.UnsupportedVersion` で明示的に拒否する（互換リーダは持たない）。
 ///   - v8: exception handling 対応（Store に tag/exn 列を追加、
 ///         Module に tags を追加、Value に exnref タグを追加）。
-pub const format_version: u32 = 8;
+///   - v9: issue 0003/0007 の WASI 拡張（WasiCtx に stdin と fd テーブルを
+///         追加）と issue 0008 のホスト extra セクション（ヘッダ TLV）対応。
+///         旧 v8 の snapshot は `error.UnsupportedVersion` で拒否する。
+pub const format_version: u32 = 9;
 
 /// ヘッダの TLV セクション種別。
 const SECTION_ENGINE_VERSION: u8 = 1;
+/// issue 0008: ホストが `snapshotWith(alloc, extra)` で埋め込んだ任意の
+/// バイト列（zatta の権限/エージェント状態のシリアライズ等）。
+const SECTION_HOST_EXTRA: u8 = 2;
+
+/// ヘッダから `SECTION_HOST_EXTRA` セクションを取り出す（無ければ null）。
+/// 返り値はヘッダ内の借用スライス。
+pub fn findHostExtra(header: []const u8) DeserializeError!?[]const u8 {
+    var hr = Reader{ .bytes = header };
+    while (hr.remaining() > 0) {
+        const stype = try hr.byte();
+        const len = try hr.int(u32);
+        const data = try hr.take(@intCast(len));
+        if (stype == SECTION_HOST_EXTRA) return data;
+    }
+    return null;
+}
+
+/// ヘッダの `SECTION_ENGINE_VERSION` を取り出す（無ければ null）。
+pub fn findEngineVersion(header: []const u8) DeserializeError!?[]const u8 {
+    var hr = Reader{ .bytes = header };
+    while (hr.remaining() > 0) {
+        const stype = try hr.byte();
+        const len = try hr.int(u32);
+        const data = try hr.take(@intCast(len));
+        if (stype == SECTION_ENGINE_VERSION) return data;
+    }
+    return null;
+}
 
 /// デシリアライズのエラー。入力は「信用できないバイト列」として扱い、
 /// 不正があれば error を返す（panic しない）。
@@ -71,6 +107,9 @@ pub const DeserializeError = error{
     InvalidFunctionIndex,
     /// FuncInst.code.host が host 関数レジストリの表現範囲（0..255）外。
     InvalidHostIndex,
+    /// issue 0008: snapshot の engine_version が現在のエンジンバージョンと
+    /// 一致しない（semver の不一致は拒否する方針）。
+    EngineVersionMismatch,
     TrailingData,
 };
 
@@ -251,10 +290,16 @@ pub fn deserializeStore(alloc: std.mem.Allocator, bytes: []const u8) Deserialize
 
 /// ヘッダ（TLV セクション列）を組み立てる。返り値は呼び出し側が解放する。
 fn buildHeader(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    return buildHeaderWithExtra(alloc, null);
+}
+
+/// ホスト extra（issue 0008）付きのヘッダを組み立てる。
+fn buildHeaderWithExtra(alloc: std.mem.Allocator, extra: ?[]const u8) std.mem.Allocator.Error![]u8 {
     var header = std.ArrayList(u8).empty;
     errdefer header.deinit(alloc);
     var hw = Writer{ .alloc = alloc, .list = &header };
     try writeSection(&hw, SECTION_ENGINE_VERSION, engine_version);
+    if (extra) |e| try writeSection(&hw, SECTION_HOST_EXTRA, e);
     return header.toOwnedSlice(alloc);
 }
 
@@ -299,6 +344,14 @@ fn parseSnapshot(bytes: []const u8) DeserializeError!Parsed {
     if (r.remaining() != 0) return error.TrailingData;
 
     return .{ .header = header, .payload = payload };
+}
+
+/// issue 0008: snapshot の `engine_version` が現在の `engine_version` と
+/// 一致するかを確認する。ヘッダに engine_version セクションが無い古い
+/// snapshot は許容する（互換のため）。一致しなければ `error.EngineVersionMismatch`。
+fn checkEngineVersion(header: []const u8) DeserializeError!void {
+    const ver = (try findEngineVersion(header)) orelse return;
+    if (!std.mem.eql(u8, ver, engine_version)) return error.EngineVersionMismatch;
 }
 
 // ---- 書き込み補助 ---------------------------------------------------------
@@ -1184,6 +1237,8 @@ pub const EngineSnapshot = struct {
     stdin: []u8,
     stdin_pos: usize,
     fds: []wasi.FdSlot,
+    /// issue 0008: ホスト extra（ヘッダの SECTION_HOST_EXTRA）。alloc 所有。
+    extra: []u8,
 
     pub fn deinit(self: *EngineSnapshot) void {
         for (self.loaded.items) |*l| {
@@ -1196,6 +1251,7 @@ pub const EngineSnapshot = struct {
         self.alloc.free(self.stdout);
         self.alloc.free(self.stderr);
         self.alloc.free(self.stdin);
+        self.alloc.free(self.extra);
         for (self.fds) |slot| {
             if (slot == .file) self.alloc.free(slot.file.path);
         }
@@ -1211,7 +1267,18 @@ pub fn serializeEngine(
     loaded: []const Loaded,
     ctx: *const wasi.WasiCtx,
 ) SerializeError![]u8 {
-    const header = try buildHeader(alloc);
+    return serializeEngineWithExtra(alloc, s, loaded, ctx, null);
+}
+
+/// issue 0008: ホスト extra バイト列をヘッダに埋め込んで直列化する。
+pub fn serializeEngineWithExtra(
+    alloc: std.mem.Allocator,
+    s: *const Store,
+    loaded: []const Loaded,
+    ctx: *const wasi.WasiCtx,
+    extra: ?[]const u8,
+) SerializeError![]u8 {
+    const header = try buildHeaderWithExtra(alloc, extra);
     defer alloc.free(header);
 
     var payload = std.ArrayList(u8).empty;
@@ -1259,6 +1326,10 @@ pub fn serializeEngine(
 /// 返り値は `EngineSnapshot.deinit`（または Engine へのムーブ）で解放する。
 pub fn deserializeEngine(alloc: std.mem.Allocator, bytes: []const u8) DeserializeError!EngineSnapshot {
     const parsed = try parseSnapshot(bytes);
+    try checkEngineVersion(parsed.header);
+    const extra_src = (try findHostExtra(parsed.header)) orelse "";
+    const extra = try alloc.dupe(u8, extra_src);
+    errdefer alloc.free(extra);
     var r = Reader{ .bytes = parsed.payload };
 
     // Store。
@@ -1320,6 +1391,7 @@ pub fn deserializeEngine(alloc: std.mem.Allocator, bytes: []const u8) Deserializ
         .stdin = wd.stdin,
         .stdin_pos = wd.stdin_pos,
         .fds = wd.fds,
+        .extra = extra,
     };
 }
 
