@@ -332,6 +332,19 @@ pub const Engine = struct {
         return null;
     }
 
+    /// WASI の preopen ディレクトリを設定する（issue 0003）。
+    /// `preopens` スライスは呼び出し側が所有し、`resumeFrom` まで有効であること。
+    /// fd 3 以降に preopen が並び、既に開いていたファイル fd は閉じられる。
+    pub fn setPreopens(self: *Engine, preopens: []const wasi.Preopen) Error!void {
+        try self.wasi_ctx.setPreopens(preopens);
+    }
+
+    /// WASI の stdin データを設定する（issue 0007）。fd_read(0) が先頭から
+    /// 読み出す。既存の stdin は置き換えられ、読み出し位置は 0 になる。
+    pub fn setStdin(self: *Engine, data: []const u8) std.mem.Allocator.Error!void {
+        try self.wasi_ctx.setStdin(data);
+    }
+
     /// 実行リソース制限を設定する（issue 0002）。`invoke` / `run` の
     /// 呼び出しごとに適用される。`max_steps` は 1 回の invoke あたりの命令
     /// 実行予算で、呼び出しごとにリセットされる。`max_memory_bytes` は
@@ -372,11 +385,35 @@ pub const Engine = struct {
             .alloc = alloc,
             .args = data.args,
             .environ = data.environ,
+            .stdin = listFromOwnedBytes(alloc, data.stdin),
+            .stdin_pos = data.stdin_pos,
             .stdout = listFromOwnedBytes(alloc, data.stdout),
             .stderr = listFromOwnedBytes(alloc, data.stderr),
             .exit_code = data.exit_code,
             .prng = .{ .s = data.prng_s },
         };
+        // fd テーブルを復元する（preopen スロットはホストが `setPreopens` で
+        // 再バインドするまで preopen 添字のみ保持する）。`data.fds` の
+        // 所有権はそのまま ctx へ移す（Engine.deinit が fds とファイル path を
+        // 解放する）。Engine へのムーブ後は `data.deinit()` を呼ばない。
+        ctx.fds = .empty;
+        try ctx.fds.ensureTotalCapacity(alloc, data.fds.len);
+        for (data.fds) |slot| {
+            ctx.fds.appendAssumeCapacity(switch (slot) {
+                .stdio => |n| .{ .stdio = n },
+                .preopen => |pi| .{ .preopen = pi },
+                .file => |f| .{ .file = .{
+                    .path = f.path,
+                    .read_only = f.read_only,
+                    .writable = f.writable,
+                    .pos = f.pos,
+                    .data = f.data,
+                } },
+                .closed => null,
+            });
+        }
+        alloc.free(data.fds);
+        data.fds = &.{};
 
         var funcs: std.ArrayList(interp.HostFunc) = .empty;
         errdefer funcs.deinit(alloc);
@@ -599,6 +636,18 @@ const testing = std.testing;
 const Builder = struct {
     list: std.ArrayList(u8) = .empty,
     a: std.mem.Allocator,
+
+    /// 符号付き LEB128（i32.const 等の即値に使う）。
+    fn sleb(self: *Builder, x: i64) !void {
+        var v = x;
+        while (true) {
+            const b: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            const done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0);
+            try self.list.append(self.a, if (done) b else (b | 0x80));
+            if (done) break;
+        }
+    }
 
     fn uleb(self: *Builder, x: u64) !void {
         var v = x;
@@ -1380,6 +1429,353 @@ test "engine memory cap rejects module exceeding cap" {
     // hello world は 1 ページ (64KiB) のメモリを宣言している。
     engine.setLimits(.{ .max_memory_bytes = 1024 });
     try testing.expectError(error.MemoryLimitExceeded, engine.load(wasm));
+}
+
+/// engine.zig テスト用の一時ディレクトリ（.zig-cache/tmp 配下）。
+const TestTmpDir = struct {
+    path: []u8,
+    fn init(alloc: std.mem.Allocator) !TestTmpDir {
+        var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer t.deinit();
+        const io = t.io();
+        const cwd = std.Io.Dir.cwd();
+        var cache = try cwd.createDirPathOpen(io, ".zig-cache", .{});
+        defer cache.close(io);
+        var tmp_root = try cache.createDirPathOpen(io, "tmp", .{});
+        defer tmp_root.close(io);
+        var rb: [16]u8 = undefined;
+        io.random(&rb);
+        var name: [32]u8 = undefined;
+        const sub = std.base64.url_safe.Encoder.encode(&name, &rb);
+        var dir = try tmp_root.createDirPathOpen(io, sub, .{});
+        defer dir.close(io);
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const n = try dir.realPath(io, &path_buf);
+        return .{ .path = try alloc.dupe(u8, path_buf[0..n]) };
+    }
+    fn deinit(self: *TestTmpDir, alloc: std.mem.Allocator) void {
+        var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer t.deinit();
+        const io = t.io();
+        std.Io.Dir.cwd().deleteTree(io, self.path) catch {};
+        alloc.free(self.path);
+    }
+};
+
+fn readTestHostFile(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8) ![]u8 {
+    var t = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer t.deinit();
+    const io = t.io();
+    var d = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer d.close(io);
+    return d.readFileAlloc(io, name, alloc, .unlimited);
+}
+
+/// WASI の preopen でファイルを作成・書き込み・読み出しするテスト用 wasm。
+/// インポート: path_open(0), fd_write(1), fd_seek(2), fd_read(3), fd_close(4)。
+/// エクスポート: run() -> i32 (0 成功, 負はエラー)。メモリ 1 ページ。
+pub fn buildFsWasm(a: std.mem.Allocator) ![]u8 {
+    var b = Builder{ .a = a };
+    try b.list.appendSlice(a, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // 型: 0: (i32,i32,i32,i32,i32,i64,i64,i32,i32)->i32 path_open
+    //     1: (i32,i32,i32,i32)->i32 fd_write/fd_read
+    //     2: (i32,i64,i32,i32)->i32 fd_seek
+    //     3: (i32)->i32 fd_close
+    //     4: ()->i32 run
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(5);
+        // type0
+        try s.byte(0x60);
+        try s.uleb(9);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.byte(0x7e);
+        try s.byte(0x7e);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        // type1
+        try s.byte(0x60);
+        try s.uleb(4);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        // type2
+        try s.byte(0x60);
+        try s.uleb(4);
+        try s.byte(0x7f);
+        try s.byte(0x7e);
+        try s.byte(0x7f);
+        try s.byte(0x7f);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        // type3
+        try s.byte(0x60);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        // type4
+        try s.byte(0x60);
+        try s.uleb(0);
+        try s.uleb(1);
+        try s.byte(0x7f);
+        try b.byte(1);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // インポート: wasi_snapshot_preview1.{path_open(0), fd_write(1), fd_seek(2), fd_read(3), fd_close(4)}
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(5);
+        try s.str(wasi_module_name);
+        try s.str("path_open");
+        try s.byte(0x00);
+        try s.uleb(0);
+        try s.str(wasi_module_name);
+        try s.str("fd_write");
+        try s.byte(0x00);
+        try s.uleb(1);
+        try s.str(wasi_module_name);
+        try s.str("fd_seek");
+        try s.byte(0x00);
+        try s.uleb(2);
+        try s.str(wasi_module_name);
+        try s.str("fd_read");
+        try s.byte(0x00);
+        try s.uleb(1);
+        try s.str(wasi_module_name);
+        try s.str("fd_close");
+        try s.byte(0x00);
+        try s.uleb(3);
+        try b.byte(2);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // 関数: run(): type4
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.uleb(4);
+        try b.byte(3);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // メモリ 1 ページ
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.byte(0x00);
+        try s.uleb(1);
+        try b.byte(5);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // エクスポート: run (func 5 = path_open..fd_close + 定義 0)
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        try s.str("run");
+        try s.byte(0x00);
+        try s.uleb(5);
+        try b.byte(7);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // データ: "hello.txt\0hello!" をオフセット 1000 に配置。
+    {
+        const data = "hello.txt\x00hello!\x00\x00\x00\x00";
+        var s = Builder{ .a = a };
+        try s.uleb(1); // count
+        try s.byte(0x00); // flag: active mem 0
+        try s.byte(0x41);
+        try s.sleb(1000);
+        try s.byte(0x0b);
+        try s.uleb(data.len);
+        try s.list.appendSlice(a, data);
+        try b.byte(11);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    // コード: run 本体
+    {
+        var s = Builder{ .a = a };
+        try s.uleb(1);
+        var body = Builder{ .a = a };
+        try body.uleb(0);
+        // path_open(fd=3, dirflags=0, path=1000, path_len=9, oflags=creat(1), base=(1<<6)|(1<<1)=66, inh=0, fdflags=0, opened_fd=2000)
+        try body.byte(0x41);
+        try body.uleb(3);
+        try body.byte(0x41);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.sleb(1000);
+        try body.byte(0x41);
+        try body.uleb(9);
+        try body.byte(0x41);
+        try body.uleb(1);
+        try body.byte(0x42);
+        try body.sleb(66);
+        try body.byte(0x42);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(2000);
+        try body.byte(0x10);
+        try body.uleb(0); // call path_open
+        try body.byte(0x1a); // drop errno
+        // fd_write(fd=mem[2000], iovs=3000, iovs_len=1, nwritten=3008)
+        try body.byte(0x41);
+        try body.uleb(3000);
+        try body.byte(0x41);
+        try body.uleb(1010);
+        try body.byte(0x36);
+        try body.uleb(0);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(3004);
+        try body.byte(0x41);
+        try body.uleb(6);
+        try body.byte(0x36);
+        try body.uleb(0);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(2000);
+        try body.byte(0x28);
+        try body.uleb(0);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(3000);
+        try body.byte(0x41);
+        try body.uleb(1);
+        try body.byte(0x41);
+        try body.uleb(3008);
+        try body.byte(0x10);
+        try body.uleb(1); // call fd_write
+        try body.byte(0x1a);
+        // fd_seek(fd, 0, 0, 3012)
+        try body.byte(0x41);
+        try body.uleb(2000);
+        try body.byte(0x28);
+        try body.uleb(0);
+        try body.uleb(0);
+        try body.byte(0x42);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(3012);
+        try body.byte(0x10);
+        try body.uleb(2); // call fd_seek
+        try body.byte(0x1a);
+        // fd_read(fd, iovs=3200 (buf=3500,len=64), 1, nread=3216)
+        try body.byte(0x41);
+        try body.uleb(3200);
+        try body.byte(0x41);
+        try body.uleb(3500);
+        try body.byte(0x36);
+        try body.uleb(0);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(3204);
+        try body.byte(0x41);
+        try body.sleb(64);
+        try body.byte(0x36);
+        try body.uleb(0);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(2000);
+        try body.byte(0x28);
+        try body.uleb(0);
+        try body.uleb(0);
+        try body.byte(0x41);
+        try body.uleb(3200);
+        try body.byte(0x41);
+        try body.uleb(1);
+        try body.byte(0x41);
+        try body.uleb(3216);
+        try body.byte(0x10);
+        try body.uleb(3); // call fd_read
+        try body.byte(0x1a);
+        // fd_close(fd)
+        try body.byte(0x41);
+        try body.uleb(2000);
+        try body.byte(0x28);
+        try body.uleb(0);
+        try body.uleb(0);
+        try body.byte(0x10);
+        try body.uleb(4); // call fd_close
+        try body.byte(0x1a);
+        // 戻り値 0
+        try body.byte(0x41);
+        try body.uleb(0);
+        try body.byte(0x0b);
+        try s.uleb(body.list.items.len);
+        try s.list.appendSlice(a, body.list.items);
+        body.list.deinit(a);
+        try b.byte(10);
+        try b.uleb(s.list.items.len);
+        try b.list.appendSlice(a, s.list.items);
+        s.list.deinit(a);
+    }
+    return b.list.toOwnedSlice(a);
+}
+
+test "engine wasi preopen: wasm module writes and reads a file" {
+    const a = testing.allocator;
+    var tmp = try TestTmpDir.init(a);
+    defer tmp.deinit(a);
+    const wasm = try buildFsWasm(a);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    try engine.setPreopens(&.{.{ .host_path = tmp.path, .guest_path = "/", .read_only = false }});
+    const idx = try engine.load(wasm);
+    const r = try engine.invoke(idx, "run", &.{});
+    defer engine.alloc.free(r);
+    try testing.expectEqual(@as(i32, 0), r[0].i32);
+
+    // ホスト FS に hello.txt が書かれている。
+    const host = try readTestHostFile(a, tmp.path, "hello.txt");
+    defer a.free(host);
+    try testing.expectEqualStrings("hello!", host);
+}
+
+test "engine wasi preopen: read-only preopen blocks file creation" {
+    const a = testing.allocator;
+    var tmp = try TestTmpDir.init(a);
+    defer tmp.deinit(a);
+    const wasm = try buildFsWasm(a);
+    defer a.free(wasm);
+
+    var engine = try Engine.init(a, &.{}, &.{});
+    defer engine.deinit();
+    // 書き込み不可の preopen で path_open(creat) が rofs で拒否され、
+    // fd_write も badf になる。run は最後に 0 を返すので、
+    // 直接ホスト関数の Errno を検証するため wasi.zig 側のテストに任せる。
+    try engine.setPreopens(&.{.{ .host_path = tmp.path, .guest_path = "/", .read_only = true }});
+    const idx = try engine.load(wasm);
+    const r = try engine.invoke(idx, "run", &.{});
+    defer engine.alloc.free(r);
+    try testing.expectEqual(@as(i32, 0), r[0].i32);
+    // ファイルは作られていない。
+    try testing.expectError(error.FileNotFound, readTestHostFile(a, tmp.path, "hello.txt"));
 }
 
 test "engine snapshot and resume rebinds custom host functions" {

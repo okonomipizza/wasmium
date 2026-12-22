@@ -963,6 +963,34 @@ fn writeWasiBody(w: *Writer, ctx: *const wasi.WasiCtx) std.mem.Allocator.Error!v
     try writeBlob(w, ctx.stderr.items);
     try w.optAddr(ctx.exit_code);
     for (ctx.prng.s) |x| try w.int(u64, x);
+    // issue 0003/0007: stdin と fd テーブル（preopen はホスト側で再バインド）。
+    try writeBlob(w, ctx.stdin.items);
+    try w.int(u64, @intCast(ctx.stdin_pos));
+    try w.int(u32, @intCast(ctx.fds.items.len));
+    for (ctx.fds.items) |entry_opt| {
+        if (entry_opt) |entry| {
+            switch (entry) {
+                .stdio => |s| {
+                    try w.byte(0);
+                    try w.byte(s);
+                },
+                .preopen => |pi| {
+                    try w.byte(1);
+                    try w.int(u32, pi);
+                },
+                .file => |f| {
+                    try w.byte(2);
+                    try writeBlob(w, f.path);
+                    try w.boolean(f.read_only);
+                    try w.boolean(f.writable);
+                    try w.int(u64, f.pos);
+                    try writeBlob(w, f.data);
+                },
+            }
+        } else {
+            try w.byte(3); // closed slot
+        }
+    }
 }
 
 // ---- Module / Instance / WasiCtx の復元 ----------------------------------
@@ -1040,6 +1068,9 @@ const WasiData = struct {
     stderr: []u8,
     exit_code: ?u32,
     prng_s: [4]u64,
+    stdin: []u8,
+    stdin_pos: usize,
+    fds: []wasi.FdSlot,
 };
 
 fn readWasiBody(alloc: std.mem.Allocator, resume_arena: *std.heap.ArenaAllocator, r: *Reader) DeserializeError!WasiData {
@@ -1057,6 +1088,44 @@ fn readWasiBody(alloc: std.mem.Allocator, resume_arena: *std.heap.ArenaAllocator
     var prng_s: [4]u64 = undefined;
     for (&prng_s) |*x| x.* = try r.int(u64);
 
+    const stdin = try readBlob(alloc, r);
+    errdefer alloc.free(stdin);
+    const stdin_pos: usize = @intCast(try r.int(u64));
+    const fd_count = try r.count();
+    const fds = try alloc.alloc(wasi.FdSlot, fd_count);
+    errdefer alloc.free(fds);
+    var fd_i: usize = 0;
+    while (fd_i < fd_count) : (fd_i += 1) {
+        const tag = try r.byte();
+        switch (tag) {
+            0 => {
+                const s = try r.byte();
+                if (s > 2) return error.InvalidValType;
+                fds[fd_i] = .{ .stdio = s };
+            },
+            1 => {
+                fds[fd_i] = .{ .preopen = try r.int(u32) };
+            },
+            2 => {
+                const path = try readBlob(alloc, r);
+                errdefer alloc.free(path);
+                const ro = try r.boolean();
+                const wr = try r.boolean();
+                const pos = try r.int(u64);
+                const data = try readBlob(alloc, r);
+                fds[fd_i] = .{ .file = .{
+                    .path = path,
+                    .read_only = ro,
+                    .writable = wr,
+                    .pos = pos,
+                    .data = data,
+                } };
+            },
+            3 => fds[fd_i] = .closed,
+            else => return error.InvalidValType,
+        }
+    }
+
     return .{
         .args = args,
         .environ = environ,
@@ -1064,6 +1133,9 @@ fn readWasiBody(alloc: std.mem.Allocator, resume_arena: *std.heap.ArenaAllocator
         .stderr = stderr,
         .exit_code = exit_code,
         .prng_s = prng_s,
+        .stdin = stdin,
+        .stdin_pos = stdin_pos,
+        .fds = fds,
     };
 }
 
@@ -1109,6 +1181,9 @@ pub const EngineSnapshot = struct {
     stderr: []u8,
     exit_code: ?u32,
     prng_s: [4]u64,
+    stdin: []u8,
+    stdin_pos: usize,
+    fds: []wasi.FdSlot,
 
     pub fn deinit(self: *EngineSnapshot) void {
         for (self.loaded.items) |*l| {
@@ -1120,6 +1195,11 @@ pub const EngineSnapshot = struct {
         self.resume_arena.deinit();
         self.alloc.free(self.stdout);
         self.alloc.free(self.stderr);
+        self.alloc.free(self.stdin);
+        for (self.fds) |slot| {
+            if (slot == .file) self.alloc.free(slot.file.path);
+        }
+        self.alloc.free(self.fds);
     }
 };
 
@@ -1212,6 +1292,13 @@ pub fn deserializeEngine(alloc: std.mem.Allocator, bytes: []const u8) Deserializ
     const wd = try readWasiBody(alloc, &resume_arena, &wr);
     errdefer alloc.free(wd.stdout);
     errdefer alloc.free(wd.stderr);
+    errdefer alloc.free(wd.stdin);
+    errdefer {
+        for (wd.fds) |slot| {
+            if (slot == .file) alloc.free(slot.file.path);
+        }
+        alloc.free(wd.fds);
+    }
     if (wr.remaining() != 0) return error.TrailingData;
 
     if (r.remaining() != 0) return error.TrailingData;
@@ -1230,6 +1317,9 @@ pub fn deserializeEngine(alloc: std.mem.Allocator, bytes: []const u8) Deserializ
         .stderr = wd.stderr,
         .exit_code = wd.exit_code,
         .prng_s = wd.prng_s,
+        .stdin = wd.stdin,
+        .stdin_pos = wd.stdin_pos,
+        .fds = wd.fds,
     };
 }
 
